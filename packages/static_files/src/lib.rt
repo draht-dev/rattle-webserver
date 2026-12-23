@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+
+//! Answers HTTP requests with the files of one folder.
+//!
+//! A path with a dot segment, a hidden name, a backslash, or an escaped `/` is answered with 404, and
+//! so is a symbolic link that leads out of the folder. The files are read whole into memory, up to a
+//! limit.
+
+mod path;
+mod serve;
+
+pub use serve::StaticFiles;

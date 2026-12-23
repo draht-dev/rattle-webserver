@@ -1,0 +1,8 @@
+{
+  "name": "draht_dev__mime",
+  "version": "0.1.0",
+  "description": "The media type of a file by its extension, ready for a Content-Type field.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["mime", "media-type", "content-type", "http"]
+}

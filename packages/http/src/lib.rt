@@ -1,0 +1,23 @@
+//! The types of an HTTP message of RFC 9110: `Method`, `Target`, `Version`, `StatusCode`, `Headers`,
+//! `Request`, and `Response`.
+//!
+//! Each value is checked when it is made, so a header value never holds a line break and a method
+//! is always a token: what holds these types can be written to a connection without a second check.
+//! Bad input is an `Err`, never a panic, and no function does IO.
+
+mod chars;
+mod headers;
+mod method;
+mod request;
+mod response;
+mod status;
+mod target;
+mod version;
+
+pub use headers::{HeaderError, HeaderName, HeaderValue, Headers};
+pub use method::{ExtensionMethod, InvalidMethod, Method};
+pub use request::Request;
+pub use response::Response;
+pub use status::{InvalidStatus, StatusCode};
+pub use target::{InvalidTarget, Target, TargetForm};
+pub use version::Version;

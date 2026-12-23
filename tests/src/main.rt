@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+//! The test program of the repository: one module per package, each with a `run` that panics at its
+//! first failed check. Exit 0 means every package passed.
+
+mod http;
+mod http1;
+mod http_date;
+mod http_server;
+mod mime;
+mod router;
+mod static_files;
+
+fn main() {
+    http::run();
+    http_date::run();
+    mime::run();
+    router::run();
+    http1::run();
+    static_files::run();
+    http_server::run();
+    println!("every package passed");
+}

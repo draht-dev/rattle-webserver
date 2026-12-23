@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+use rattlebell__datetime::Weekday;
+
+/// The months in order, as every form writes them.
+pub(crate) const MONTHS: [&str; 12] =
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// The whole name of a day, as the form of RFC 850 writes it. Its first three letters are the short
+/// name of the other two forms.
+pub(crate) fn day_name(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Monday => "Monday",
+        Weekday::Tuesday => "Tuesday",
+        Weekday::Wednesday => "Wednesday",
+        Weekday::Thursday => "Thursday",
+        Weekday::Friday => "Friday",
+        Weekday::Saturday => "Saturday",
+        Weekday::Sunday => "Sunday",
+    }
+}

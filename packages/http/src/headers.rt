@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::chars::{first_non_token, is_value_byte, trimmed};
+
+/// The name of a header field, a token kept in lower case, since names ignore case.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeaderName(String);
+
+/// The value of a header field: bytes without CR, LF, NUL, or another control byte but the tab,
+/// and without a blank at either end.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeaderValue(Vec<u8>);
+
+/// Why a text is no header name or value. An offset counts bytes from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeaderError {
+    /// The name is empty.
+    EmptyName,
+    /// The name holds a byte that no token takes, such as a space or a colon.
+    InvalidNameByte {
+        /// The position of the byte in the name.
+        offset: usize,
+    },
+    /// The value holds a control byte, such as CR, LF, or NUL.
+    InvalidValueByte {
+        /// The position of the byte in the value.
+        offset: usize,
+    },
+}
+
+impl fmt::Display for HeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeaderError::EmptyName => write!(f, "the header name is empty"),
+            HeaderError::InvalidNameByte { offset } => {
+                write!(f, "the header name holds a byte no token takes at offset {}", offset)
+            }
+            HeaderError::InvalidValueByte { offset } => {
+                write!(f, "the header value holds a control byte at offset {}", offset)
+            }
+        }
+    }
+}
+
+impl HeaderName {
+    /// The name written as `text`, in any case.
+    pub fn parse(text: &str) -> Result<HeaderName, HeaderError> {
+        if text.is_empty() {
+            return Err(HeaderError::EmptyName);
+        }
+        if let Some(offset) = first_non_token(text.as_bytes()) {
+            return Err(HeaderError::InvalidNameByte { offset });
+        }
+        Ok(HeaderName(text.to_ascii_lowercase()))
+    }
+
+    /// The name in lower case.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl HeaderValue {
+    /// The value of `bytes`, without the blanks at its ends.
+    pub fn from_bytes(bytes: &[u8]) -> Result<HeaderValue, HeaderError> {
+        let mut index = 0;
+        while index < bytes.len() {
+            if !is_value_byte(bytes[index]) {
+                return Err(HeaderError::InvalidValueByte { offset: index });
+            }
+            index += 1;
+        }
+        let (start, end) = trimmed(bytes, 0, bytes.len());
+        Ok(HeaderValue(bytes[start..end].to_vec()))
+    }
+
+    /// The bytes of the value.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// The value as text, or `None` when it is not UTF-8.
+    pub fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.0.as_slice()).ok()
+    }
+}
+
+/// The header fields of a message, in the order they were added. A name may stand more than once.
+///
+/// A look-up walks the list, so a reader of a connection has to limit how many fields it takes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Headers {
+    fields: Vec<(HeaderName, HeaderValue)>,
+}
+
+impl Headers {
+    /// No fields.
+    pub fn new() -> Headers {
+        Headers { fields: Vec::new() }
+    }
+
+    /// The number of fields.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether there is no field.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// The fields in order.
+    pub fn as_slice(&self) -> &[(HeaderName, HeaderValue)] {
+        self.fields.as_slice()
+    }
+
+    /// The first value of `name`, in any case.
+    pub fn get(&self, name: &str) -> Option<&HeaderValue> {
+        for field in &self.fields {
+            if field.0.as_str().eq_ignore_ascii_case(name) {
+                return Some(&field.1);
+            }
+        }
+        None
+    }
+
+    /// The first value of `name` as text; `None` when there is none or it is not UTF-8.
+    pub fn get_str(&self, name: &str) -> Option<&str> {
+        match self.get(name) {
+            Some(value) => value.as_str(),
+            None => None,
+        }
+    }
+
+    /// Every value of `name`, in order.
+    pub fn get_all(&self, name: &str) -> Vec<&HeaderValue> {
+        let mut values = Vec::new();
+        for field in &self.fields {
+            if field.0.as_str().eq_ignore_ascii_case(name) {
+                values.push(&field.1);
+            }
+        }
+        values
+    }
+
+    /// Whether there is a field of `name`.
+    pub fn contains(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Whether a value of `name`, read as a list between commas, holds `token` in any case, as
+    /// `Connection: keep-alive, Upgrade` holds `upgrade`.
+    pub fn has_token(&self, name: &str, token: &str) -> bool {
+        for field in &self.fields {
+            if field.0.as_str().eq_ignore_ascii_case(name) && list_holds(field.1.as_bytes(), token.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds a field after the others, and keeps those of the same name.
+    pub fn append(&mut self, name: &str, value: &str) -> Result<(), HeaderError> {
+        self.append_bytes(name, value.as_bytes())
+    }
+
+    /// Adds a field whose value may hold bytes that are not UTF-8.
+    pub fn append_bytes(&mut self, name: &str, value: &[u8]) -> Result<(), HeaderError> {
+        let name = HeaderName::parse(name)?;
+        let value = HeaderValue::from_bytes(value)?;
+        self.fields.push((name, value));
+        Ok(())
+    }
+
+    /// Puts one field in place of every field of the same name. On an `Err` nothing changes.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), HeaderError> {
+        let parsed = HeaderName::parse(name)?;
+        let value = HeaderValue::from_bytes(value.as_bytes())?;
+        self.remove(name);
+        self.fields.push((parsed, value));
+        Ok(())
+    }
+
+    /// Removes every field of `name`, and says whether there was one.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.fields.len();
+        self.fields.retain(|field| !field.0.as_str().eq_ignore_ascii_case(name));
+        self.fields.len() < before
+    }
+}
+
+fn list_holds(bytes: &[u8], token: &[u8]) -> bool {
+    let mut start = 0;
+    while start <= bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b',' {
+            end += 1;
+        }
+        let (first, last) = trimmed(bytes, start, end);
+        if last > first && bytes[first..last].eq_ignore_ascii_case(token) {
+            return true;
+        }
+        start = end + 1;
+    }
+    false
+}

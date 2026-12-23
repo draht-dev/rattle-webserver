@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+//! A small website and JSON API. `hello [address] [folder]` serves the files of a folder below
+//! `/static/`, and the routes below.
+
+use std::env;
+
+use draht_dev__http::{Method, Request, Response, StatusCode};
+use draht_dev__http_server::{Config, Server};
+use draht_dev__router::{Match, Params, Router};
+use draht_dev__static_files::StaticFiles;
+use rattlebell__json::{parse, Object, Value};
+
+/// What the handlers share.
+struct App {
+    files: Option<StaticFiles>,
+}
+
+type Handler = fn(&App, &Request, &Params) -> Response;
+
+fn main() {
+    let arguments: Vec<String> = env::args().collect();
+    let address = arguments.get(1).map_or("127.0.0.1:8080", |text| text.as_str());
+    let files = arguments.get(2).map(|folder| StaticFiles::new(folder).expect("the folder can't be read"));
+
+    let mut router: Router<Handler> = Router::new();
+    router.add(Method::Get, "/", home).unwrap();
+    router.add(Method::Get, "/hello/:name", hello).unwrap();
+    router.add(Method::Post, "/api/sum", sum).unwrap();
+    router.add(Method::Get, "/static/*path", assets).unwrap();
+
+    let app = App { files };
+    let server = Server::bind(address, Config::standard()).expect("the address can't be bound");
+    println!("listening on http://{}", server.local_addr());
+    server.run(move |request| route(&router, &app, request));
+}
+
+fn route(router: &Router<Handler>, app: &App, request: &Request) -> Response {
+    match router.find(&request.method, request.path()) {
+        Match::Found { value, params } => (*value)(app, request, &params),
+        Match::MethodNotAllowed { allowed } => {
+            let mut names = String::new();
+            for method in &allowed {
+                if !names.is_empty() {
+                    names.push_str(", ");
+                }
+                names.push_str(method.as_str());
+            }
+            let mut response = Response::text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
+            let _ = response.headers.set("allow", &names);
+            response
+        }
+        Match::NotFound => Response::text(StatusCode::NOT_FOUND, "Not Found\n"),
+        Match::InvalidPath => Response::text(StatusCode::BAD_REQUEST, "Bad Request\n"),
+    }
+}
+
+fn home(_app: &App, _request: &Request, _params: &Params) -> Response {
+    Response::html(StatusCode::OK, "<!doctype html><title>Rattle</title><h1>Hello from Rattle</h1>\n")
+}
+
+fn hello(_app: &App, _request: &Request, params: &Params) -> Response {
+    Response::text(StatusCode::OK, &format!("Hello, {}!\n", params.get("name").unwrap_or("you")))
+}
+
+/// Takes `{"numbers": [1, 2]}` and gives `{"sum": 3}`.
+fn sum(_app: &App, request: &Request, _params: &Params) -> Response {
+    let value = match request.body_str().map(parse) {
+        Some(Ok(value)) => value,
+        _ => return Response::json(StatusCode::BAD_REQUEST, "{\"error\":\"the body is no JSON\"}\n"),
+    };
+    let mut total: i64 = 0;
+    let numbers = match value.get("numbers").and_then(Value::as_array) {
+        Some(numbers) => numbers,
+        None => return Response::json(StatusCode::UNPROCESSABLE_CONTENT, "{\"error\":\"numbers is no array\"}\n"),
+    };
+    for number in numbers {
+        // A `+` that overflows would panic, and so end the server.
+        total = match number.as_i64().and_then(|number| total.checked_add(number)) {
+            Some(total) => total,
+            None => return Response::json(StatusCode::UNPROCESSABLE_CONTENT, "{\"error\":\"no sum\"}\n"),
+        };
+    }
+    let mut answer = Object::new();
+    answer.insert(String::from("sum"), Value::from(total));
+    Response::json(StatusCode::OK, &format!("{}\n", Value::Object(answer)))
+}
+
+fn assets(app: &App, request: &Request, params: &Params) -> Response {
+    match &app.files {
+        Some(files) => files.serve_path(request, params.get("path").unwrap_or("")),
+        None => Response::text(StatusCode::NOT_FOUND, "Not Found\n"),
+    }
+}

@@ -1,0 +1,48 @@
+#![dialect(Rust)]
+
+//! The character classes of RFC 9110, section 5.
+
+/// Whether `byte` is a `tchar` of section 5.6.2, the bytes of a token.
+pub(crate) fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// The position of the first byte of `bytes` that no token takes, or `None` when all fit.
+pub(crate) fn first_non_token(bytes: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    while index < bytes.len() {
+        if !is_token_byte(bytes[index]) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether `byte` may stand in a field value of section 5.5: a visible byte, a space, a tab, or a
+/// byte from 0x80. No other control byte, so no CR, LF, or NUL.
+pub(crate) fn is_value_byte(byte: u8) -> bool {
+    byte == b'\t' || (byte >= 0x20 && byte != 0x7f)
+}
+
+/// Whether `byte` is the optional whitespace of section 5.6.3.
+pub(crate) fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+/// The range of `bytes` without the blanks at its two ends.
+pub(crate) fn trimmed(bytes: &[u8], start: usize, end: usize) -> (usize, usize) {
+    let mut first = start;
+    let mut last = end;
+    while first < last && is_blank(bytes[first]) {
+        first += 1;
+    }
+    while last > first && is_blank(bytes[last - 1]) {
+        last -= 1;
+    }
+    (first, last)
+}

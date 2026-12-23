@@ -1,0 +1,8 @@
+//! The media type of a file by its extension, ready for a `Content-Type` field.
+//!
+//! The table holds the types a website serves. No function reads a file, so a wrong extension gives
+//! a wrong type.
+
+mod table;
+
+pub use table::{from_extension, from_path, OCTET_STREAM};

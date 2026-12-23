@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// One segment of a pattern.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Piece {
+    /// A segment that has to be this text.
+    Literal(String),
+    /// `:name`, any one segment that is not empty.
+    Param(String),
+    /// `*name`, the rest of the path.
+    Rest(String),
+}
+
+/// Why a pattern was not added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PatternError {
+    /// The pattern does not start with `/`.
+    NoLeadingSlash,
+    /// The name after a `:` or a `*` is empty, or holds a byte that is no letter, digit, or `_`.
+    InvalidName {
+        /// Which segment, counted from 0.
+        segment: usize,
+    },
+    /// Two segments have one name.
+    RepeatedName {
+        /// The second of them, counted from 0.
+        segment: usize,
+    },
+    /// A `*` segment is not the last one.
+    RestNotLast {
+        /// Which segment, counted from 0.
+        segment: usize,
+    },
+    /// The router has a route for the same method that takes the same paths.
+    Duplicate,
+}
+
+impl fmt::Display for PatternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PatternError::NoLeadingSlash => write!(f, "the pattern does not start with /"),
+            PatternError::InvalidName { segment } => write!(f, "segment {} has no valid name", segment),
+            PatternError::RepeatedName { segment } => write!(f, "segment {} repeats a name", segment),
+            PatternError::RestNotLast { segment } => write!(f, "the * of segment {} is not at the end", segment),
+            PatternError::Duplicate => write!(f, "a route of this method takes the same paths"),
+        }
+    }
+}
+
+/// The segments of `path` after its first `/`: `/a/` has `a` and an empty one, and `/` an empty one.
+pub(crate) fn segments(path: &str) -> Vec<&str> {
+    let bytes = path.as_bytes();
+    let mut found = Vec::new();
+    let mut start = 1;
+    let mut index = 1;
+    while index <= bytes.len() {
+        if index == bytes.len() || bytes[index] == b'/' {
+            found.push(&path[start..index]);
+            start = index + 1;
+        }
+        index += 1;
+    }
+    found
+}
+
+/// The pieces of a pattern such as `/users/:id`.
+pub(crate) fn parse(pattern: &str) -> Result<Vec<Piece>, PatternError> {
+    if !pattern.as_bytes().starts_with(b"/") {
+        return Err(PatternError::NoLeadingSlash);
+    }
+    let texts = segments(pattern);
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut segment = 0;
+    while segment < texts.len() {
+        let text = texts[segment];
+        let bytes = text.as_bytes();
+        let is_param = bytes.starts_with(b":");
+        let is_rest = bytes.starts_with(b"*");
+        if !is_param && !is_rest {
+            pieces.push(Piece::Literal(String::from(text)));
+            segment += 1;
+            continue;
+        }
+        let name = &text[1..text.len()];
+        if name.is_empty() || !name.as_bytes().iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_') {
+            return Err(PatternError::InvalidName { segment });
+        }
+        for piece in &pieces {
+            if let Piece::Param(other) = piece {
+                if other.as_str() == name {
+                    return Err(PatternError::RepeatedName { segment });
+                }
+            }
+        }
+        if is_rest {
+            if segment + 1 != texts.len() {
+                return Err(PatternError::RestNotLast { segment });
+            }
+            pieces.push(Piece::Rest(String::from(name)));
+        } else {
+            pieces.push(Piece::Param(String::from(name)));
+        }
+        segment += 1;
+    }
+    Ok(pieces)
+}
+
+/// Whether two patterns take the same paths, whatever their names.
+pub(crate) fn same_shape(left: &[Piece], right: &[Piece]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        let same = match (&left[index], &right[index]) {
+            (Piece::Literal(one), Piece::Literal(other)) => one.as_str() == other.as_str(),
+            (Piece::Param(_), Piece::Param(_)) => true,
+            (Piece::Rest(_), Piece::Rest(_)) => true,
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether `left` is to be taken before `right`, when both take a path: at the first segment where
+/// they differ in kind, a literal comes before a parameter, and that before the rest.
+pub(crate) fn is_closer(left: &[Piece], right: &[Piece]) -> bool {
+    let mut index = 0;
+    while index < left.len() && index < right.len() {
+        let (one, other) = (rank(&left[index]), rank(&right[index]));
+        if one != other {
+            return one < other;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn rank(piece: &Piece) -> u8 {
+    match piece {
+        Piece::Literal(_) => 0,
+        Piece::Param(_) => 1,
+        Piece::Rest(_) => 2,
+    }
+}

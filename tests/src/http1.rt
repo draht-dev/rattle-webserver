@@ -1,0 +1,258 @@
+use draht_dev__http::{Method, Request, Response, StatusCode, Target, Version};
+use draht_dev__http1::{encode_response, DecodeError, Exchange, Limits, RequestDecoder};
+
+pub fn run() {
+    whole_requests();
+    refusals();
+    limits();
+    continues();
+    responses();
+    println!("http1: ok");
+}
+
+fn small() -> Limits {
+    Limits { max_head_bytes: 200, max_header_count: 4, max_target_bytes: 20, max_body_bytes: 10 }
+}
+
+/// Every request of `bytes`, fed in pieces of `size`, and the error that ended them.
+fn decode(bytes: &[u8], size: usize, limits: Limits) -> (Vec<Request>, Option<DecodeError>, bool) {
+    let mut decoder = RequestDecoder::new(limits);
+    let mut requests = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let end = if bytes.len() - start < size { bytes.len() } else { start + size };
+        decoder.feed(&bytes[start..end]);
+        loop {
+            match decoder.next() {
+                Ok(Some(request)) => requests.push(request),
+                Ok(None) => break,
+                Err(error) => {
+                    // The error stays, whatever comes after it.
+                    decoder.feed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+                    assert_eq!(decoder.next(), Err(error));
+                    return (requests, Some(error), false);
+                }
+            }
+        }
+        start = end;
+    }
+    (requests, None, decoder.is_idle())
+}
+
+/// The requests of `bytes`, which have to be the same however the bytes are cut.
+fn all(bytes: &[u8]) -> Vec<Request> {
+    let whole = decode(bytes, bytes.len(), Limits::standard());
+    assert_eq!(whole.1, None);
+    assert!(whole.2);
+    for size in [1, 2, 3, 7, 16] {
+        assert!(decode(bytes, size, Limits::standard()) == whole);
+    }
+    whole.0
+}
+
+fn error(bytes: &[u8], limits: Limits) -> DecodeError {
+    let whole = decode(bytes, bytes.len(), limits);
+    assert_eq!(whole.0.len(), 0);
+    let split = decode(bytes, 1, limits);
+    assert_eq!(split.0.len(), 0);
+    assert_eq!(split.1, whole.1);
+    whole.1.expect("the bytes were taken")
+}
+
+fn whole_requests() {
+    let requests = all(b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nAccept:  */* \r\nX-Empty:\r\n\r\n");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, Method::Get);
+    assert_eq!(request.path(), "/a");
+    assert_eq!(request.query(), Some("b=c"));
+    assert_eq!(request.version, Version::Http11);
+    assert_eq!(request.headers.get_str("accept"), Some("*/*"));
+    assert_eq!(request.headers.get_str("x-empty"), Some(""));
+    assert!(request.body.is_empty());
+
+    // Requests that arrive together, empty lines before one, and each kind of body.
+    let requests = all(
+        b"\r\n\r\nPOST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloPOST /2 HTTP/1.1\r\nHost: a\r\n\
+          Transfer-Encoding: Chunked\r\n\r\n4;name=\"v\"\r\nWiki\r\n00A\r\npedia in\r\n\r\n0\r\nX-Sum: 1\r\n\r\n\
+          GET /3 HTTP/1.0\r\n\r\n",
+    );
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].body_str(), Some("hello"));
+    assert_eq!(requests[1].body_str(), Some("Wikipedia in\r\n"));
+    assert_eq!(requests[1].headers.get_str("content-length"), Some("14"));
+    assert!(!requests[1].headers.contains("transfer-encoding"));
+    assert!(!requests[1].headers.contains("x-sum"));
+    assert_eq!(requests[2].version, Version::Http10);
+
+    assert_eq!(all(b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n")[0].target.as_str(), "a:443");
+    assert_eq!(all(b"OPTIONS * HTTP/1.1\r\nHost: [::1]:80\r\n\r\n")[0].path(), "*");
+    assert_eq!(all(b"GET / HTTP/1.7\r\nHost: a\r\n\r\n")[0].version, Version::Http11);
+
+    // A request that is cut off is none, and not idle.
+    let cut = decode(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhell", 9, Limits::standard());
+    assert_eq!(cut.0.len(), 0);
+    assert_eq!(cut.1, None);
+    assert!(!cut.2);
+}
+
+fn refusals() {
+    let cases: [(&[u8], DecodeError); 36] = [
+        (b"GET / HTTP/1.1\nHost: a\n\n", DecodeError::BareLineFeed),
+        (b"GET / HTTP/1.1\r\nHost: a\nX: b\r\n\r\n", DecodeError::BareLineFeed),
+        (b"\n", DecodeError::BareLineFeed),
+        (b"GET /\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET / x HTTP/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET / http/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET a HTTP/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET /\xff HTTP/1.1\r\nHost: a\r\n\r\n", DecodeError::InvalidRequestLine),
+        (b"GET / HTTP/1.1\rX\r\nHost: a\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", DecodeError::UnsupportedVersion),
+        (b"GET / HTTP/1.1\r\nHost : a\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\n Host: a\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nnothing\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nX: a\0b\r\n\r\n", DecodeError::InvalidHeader),
+        (b"GET / HTTP/1.1\r\n\r\n", DecodeError::InvalidHost),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", DecodeError::InvalidHost),
+        (b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", DecodeError::InvalidHost),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\n", DecodeError::InvalidContentLength),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n", DecodeError::InvalidContentLength),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n", DecodeError::InvalidContentLength),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", DecodeError::AmbiguousLength),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            DecodeError::AmbiguousLength,
+        ),
+        (b"GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", DecodeError::AmbiguousLength),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            DecodeError::UnsupportedTransferEncoding,
+        ),
+        (
+            b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
+            DecodeError::UnsupportedTransferEncoding,
+        ),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nExpect: tea\r\n\r\n", DecodeError::UnsupportedExpectation),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\r\n", DecodeError::InvalidChunk),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0x1\r\n", DecodeError::InvalidChunk),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n", DecodeError::InvalidChunk),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab\r\n", DecodeError::InvalidChunk),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\na", DecodeError::BareLineFeed),
+    ];
+    for (bytes, expected) in cases {
+        assert_eq!(error(bytes, Limits::standard()), expected);
+    }
+}
+
+fn limits() {
+    let head = b"GET /aaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789";
+    assert_eq!(decode(head, 1, small()).0.len(), 1);
+    assert_eq!(error(b"GET /aaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: a\r\n\r\n", small()), DecodeError::TargetTooLong);
+    assert_eq!(
+        error(b"GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\n\r\n", small()),
+        DecodeError::HeadTooLarge
+    );
+    // A line without an end is refused at the limit, not kept.
+    let endless = vec![b'a'; 201];
+    assert_eq!(error(&endless, small()), DecodeError::HeadTooLarge);
+
+    let lengths: [&[u8]; 3] = [b"11", b"99999999999999999999999999", b"18446744073709551617"];
+    for length in lengths {
+        let mut bytes = b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: ".to_vec();
+        bytes.extend_from_slice(length);
+        bytes.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(error(&bytes, small()), DecodeError::BodyTooLarge);
+    }
+    let sizes: [(&[u8], DecodeError); 5] = [
+        (b"b\r\n", DecodeError::BodyTooLarge),
+        (b"6\r\n012345\r\n5\r\n", DecodeError::BodyTooLarge),
+        (b"ffffffffffffffff\r\n", DecodeError::BodyTooLarge),
+        (b"10000000000000001\r\n", DecodeError::InvalidChunk),
+        (b"0\r\nno trailer\r\n", DecodeError::InvalidHeader),
+    ];
+    for (chunks, expected) in sizes {
+        let mut bytes = b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        bytes.extend_from_slice(chunks);
+        assert_eq!(error(&bytes, small()), expected);
+    }
+    let mut extension = b"GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;".to_vec();
+    extension.extend_from_slice(&[b'a'; 300]);
+    assert_eq!(error(&extension, small()), DecodeError::InvalidChunk);
+
+    assert_eq!(DecodeError::BodyTooLarge.status(), StatusCode::CONTENT_TOO_LARGE);
+    assert_eq!(DecodeError::HeadTooLarge.status(), StatusCode::HEADERS_TOO_LARGE);
+    assert_eq!(DecodeError::InvalidChunk.status(), StatusCode::BAD_REQUEST);
+}
+
+fn continues() {
+    let mut decoder = RequestDecoder::new(Limits::standard());
+    assert!(decoder.is_idle());
+    decoder.feed(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 2\r\n\r\n");
+    assert_eq!(decoder.next(), Ok(None));
+    assert!(!decoder.is_idle());
+    assert!(decoder.take_continue());
+    assert!(!decoder.take_continue());
+    decoder.feed(b"ok");
+    assert!(decoder.next().unwrap().is_some());
+    assert!(!decoder.take_continue());
+    assert!(decoder.is_idle());
+}
+
+fn request(method: Method, version: Version, connection: &str) -> Request {
+    let mut request = Request::new(method, Target::parse("/").unwrap());
+    request.version = version;
+    if !connection.is_empty() {
+        request.headers.set("connection", connection).unwrap();
+    }
+    request
+}
+
+fn written(response: &Response, exchange: &Exchange) -> String {
+    String::from_utf8(encode_response(response, exchange, Some("now"))).unwrap()
+}
+
+fn responses() {
+    let get = Exchange::of(&request(Method::Get, Version::Http11, ""));
+    let head = Exchange::of(&request(Method::Head, Version::Http11, ""));
+    let mut hello = Response::text(StatusCode::OK, "hello");
+    // Framing fields of the caller are not trusted.
+    hello.headers.set("content-length", "99").unwrap();
+    hello.headers.set("transfer-encoding", "chunked").unwrap();
+    let start = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ndate: now\r\ncontent-length: 5\r\n";
+    assert_eq!(written(&hello, &get), format!("{}\r\nhello", start));
+    assert_eq!(written(&hello, &head), format!("{}\r\n", start));
+    assert_eq!(written(&hello, &get.and_close()), format!("{}connection: close\r\n\r\nhello", start));
+
+    let old = Exchange::of(&request(Method::Get, Version::Http10, "Keep-Alive"));
+    assert!(old.keeps_alive_after(&hello));
+    assert_eq!(written(&hello, &old), format!("{}connection: keep-alive\r\n\r\nhello", start));
+    assert!(!Exchange::of(&request(Method::Get, Version::Http10, "")).keeps_alive_after(&hello));
+    assert!(!Exchange::of(&request(Method::Get, Version::Http11, "x, Close")).keeps_alive_after(&hello));
+    assert!(!Exchange::of(&request(Method::Connect, Version::Http11, "")).keeps_alive_after(&hello));
+    assert!(!Exchange::closing().keeps_alive_after(&hello));
+    hello.headers.set("connection", "close").unwrap();
+    assert!(!get.keeps_alive_after(&hello));
+
+    let mut empty = Response::new(StatusCode::NO_CONTENT);
+    empty.body = b"dropped".to_vec();
+    assert_eq!(written(&empty, &get), "HTTP/1.1 204 No Content\r\ndate: now\r\n\r\n");
+    empty.status = StatusCode::NOT_MODIFIED;
+    assert_eq!(written(&empty, &get), "HTTP/1.1 304 Not Modified\r\ndate: now\r\n\r\n");
+    empty.status = StatusCode::new(205).unwrap();
+    assert_eq!(written(&empty, &get), "HTTP/1.1 205 Reset Content\r\ndate: now\r\ncontent-length: 0\r\n\r\n");
+    empty.status = StatusCode::CONTINUE;
+    assert_eq!(
+        written(&empty, &get),
+        "HTTP/1.1 500 Internal Server Error\r\ndate: now\r\ncontent-length: 0\r\n\r\n"
+    );
+
+    let dated = Response::new(StatusCode::OK).with_header("Date", "then").unwrap();
+    assert_eq!(written(&dated, &get), "HTTP/1.1 200 OK\r\ndate: then\r\ncontent-length: 0\r\n\r\n");
+    let bytes = encode_response(&Response::new(StatusCode::OK), &get, Some("a\r\nb: c"));
+    assert_eq!(bytes.as_slice(), b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+}

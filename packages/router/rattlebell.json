@@ -1,0 +1,12 @@
+{
+  "name": "draht_dev__router",
+  "version": "0.1.0",
+  "description": "Finds the route of an HTTP request by its method and path, with parameters such as /users/:id and a trailing wildcard.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["router", "http", "routing", "web"],
+  "dependencies": {
+    "draht_dev__http": { "path": "../http", "version": "^0.1.0" },
+    "rattlebell__url": "^0.1.0"
+  }
+}

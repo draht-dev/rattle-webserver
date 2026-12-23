@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+//! The request line and the header fields, once all their bytes are there.
+
+use draht_dev__http::{Headers, Method, Request, Target, Version};
+
+use crate::error::DecodeError;
+use crate::limits::Limits;
+
+/// The request of `head`, the lines of a head with their CRLFs and without the empty line. It has no
+/// body yet.
+pub(crate) fn parse_head(head: &[u8], limits: &Limits) -> Result<Request, DecodeError> {
+    let line_end = find(head, 0, b'\r');
+    let mut request = parse_request_line(&head[0..line_end], limits)?;
+    let mut start = line_end + 2;
+    while start < head.len() {
+        let end = find(head, start, b'\n');
+        // The decoder saw a CR before each LF, so the line has at least that byte.
+        if request.headers.len() >= limits.max_header_count {
+            return Err(DecodeError::HeadTooLarge);
+        }
+        parse_field(&head[start..end - 1], &mut request.headers)?;
+        start = end + 1;
+    }
+    check_host(&request)?;
+    check_expectation(&request)?;
+    Ok(request)
+}
+
+/// Adds the field of one line without its CRLF. `HeaderName` takes no blank, which refuses a space
+/// before the colon and a folded line, and `HeaderValue` no CR.
+pub(crate) fn parse_field(line: &[u8], headers: &mut Headers) -> Result<(), DecodeError> {
+    let colon = find(line, 0, b':');
+    if colon == line.len() {
+        return Err(DecodeError::InvalidHeader);
+    }
+    let name = match std::str::from_utf8(&line[0..colon]) {
+        Ok(name) => name,
+        Err(_) => return Err(DecodeError::InvalidHeader),
+    };
+    headers.append_bytes(name, &line[colon + 1..line.len()]).map_err(|_| DecodeError::InvalidHeader)
+}
+
+fn parse_request_line(line: &[u8], limits: &Limits) -> Result<Request, DecodeError> {
+    let first = find(line, 0, b' ');
+    if first == line.len() {
+        return Err(DecodeError::InvalidRequestLine);
+    }
+    let second = find(line, first + 1, b' ');
+    if second == line.len() {
+        return Err(DecodeError::InvalidRequestLine);
+    }
+    let method = match Method::parse(text(&line[0..first])?) {
+        Ok(method) => method,
+        Err(_) => return Err(DecodeError::InvalidRequestLine),
+    };
+    let version = parse_version(&line[second + 1..line.len()])?;
+    if second - first - 1 > limits.max_target_bytes {
+        return Err(DecodeError::TargetTooLong);
+    }
+    let written = text(&line[first + 1..second])?;
+    let target = if method == Method::Connect { Target::parse_authority(written) } else { Target::parse(written) };
+    let target = match target {
+        Ok(target) => target,
+        Err(_) => return Err(DecodeError::InvalidRequestLine),
+    };
+    let mut request = Request::new(method, target);
+    request.version = version;
+    Ok(request)
+}
+
+/// A minor version above 1 is read as 1.1, as RFC 9110, section 2.5, asks.
+fn parse_version(bytes: &[u8]) -> Result<Version, DecodeError> {
+    let has_form = bytes.len() == 8
+        && bytes.starts_with(b"HTTP/")
+        && bytes[5].is_ascii_digit()
+        && bytes[6] == b'.'
+        && bytes[7].is_ascii_digit();
+    if !has_form {
+        return Err(DecodeError::InvalidRequestLine);
+    }
+    if bytes[5] != b'1' {
+        return Err(DecodeError::UnsupportedVersion);
+    }
+    Ok(if bytes[7] == b'0' { Version::Http10 } else { Version::Http11 })
+}
+
+fn check_host(request: &Request) -> Result<(), DecodeError> {
+    let hosts = request.headers.get_all("host");
+    if hosts.len() > 1 || (hosts.is_empty() && request.version == Version::Http11) {
+        return Err(DecodeError::InvalidHost);
+    }
+    for host in hosts {
+        for byte in host.as_bytes() {
+            let byte = *byte;
+            let fits = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.' | b'_' | b'~' | b'%' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b','
+                        | b';' | b'=' | b':' | b'[' | b']'
+                );
+            if !fits {
+                return Err(DecodeError::InvalidHost);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_expectation(request: &Request) -> Result<(), DecodeError> {
+    for value in request.headers.get_all("expect") {
+        if !value.as_bytes().eq_ignore_ascii_case(b"100-continue") {
+            return Err(DecodeError::UnsupportedExpectation);
+        }
+    }
+    Ok(())
+}
+
+fn text(bytes: &[u8]) -> Result<&str, DecodeError> {
+    std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidRequestLine)
+}
+
+/// The position of the first `wanted` in `bytes` from `start`, or the length.
+fn find(bytes: &[u8], start: usize, wanted: u8) -> usize {
+    let mut index = start;
+    while index < bytes.len() && bytes[index] != wanted {
+        index += 1;
+    }
+    index
+}

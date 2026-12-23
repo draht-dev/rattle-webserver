@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use draht_dev__http::{Method, Request, Response, StatusCode, Version};
+
+/// The interim response that asks a client for the body it holds back.
+pub const CONTINUE: &[u8; 25] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// What the writer of a response has to know of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Exchange {
+    is_head: bool,
+    keeps_alive: bool,
+    version: Version,
+}
+
+impl Exchange {
+    /// The exchange a request starts. The connection stays open when the client can take that: by
+    /// default in HTTP/1.1, and on `Connection: keep-alive` in HTTP/1.0. It never does after
+    /// `CONNECT`, since what follows that is no HTTP.
+    pub fn of(request: &Request) -> Exchange {
+        let asks_to_close = request.headers.has_token("connection", "close");
+        let asks_to_keep = request.headers.has_token("connection", "keep-alive");
+        let can_keep = match request.version {
+            Version::Http11 => true,
+            Version::Http10 => asks_to_keep,
+        };
+        Exchange {
+            is_head: request.method == Method::Head,
+            keeps_alive: can_keep && !asks_to_close && request.method != Method::Connect,
+            version: request.version,
+        }
+    }
+
+    /// The exchange of a request that could not be read, after which the connection closes.
+    pub fn closing() -> Exchange {
+        Exchange { is_head: false, keeps_alive: false, version: Version::Http11 }
+    }
+
+    /// The same exchange, after which the connection closes.
+    pub fn and_close(self) -> Exchange {
+        Exchange { is_head: self.is_head, keeps_alive: false, version: self.version }
+    }
+
+    /// Whether the connection stays open after `response`, which may ask to close it with
+    /// `Connection: close`.
+    pub fn keeps_alive_after(&self, response: &Response) -> bool {
+        self.keeps_alive && !response.headers.has_token("connection", "close")
+    }
+}
+
+/// The bytes of a whole response. `date` is the value of its `Date` field, such as
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, unless the response has one; one that is no header value is left
+/// out.
+///
+/// It writes `Content-Length` and `Connection` itself, and leaves out those of the response and its
+/// `Transfer-Encoding`. The answer to a `HEAD` has the length of the body and not the body, and one
+/// with 204, 205, or 304 has no body. A 1xx code ends no exchange, so it is sent as an empty 500.
+pub fn encode_response(response: &Response, exchange: &Exchange, date: Option<&str>) -> Vec<u8> {
+    let is_final = !response.status.is_informational();
+    let status = if is_final { response.status } else { StatusCode::INTERNAL_SERVER_ERROR };
+    let has_body = is_final && status.allows_body() && status.code() != 205;
+    let length = if has_body { response.body.len() } else { 0 };
+
+    let mut bytes = Vec::with_capacity(256 + length);
+    bytes.extend_from_slice(b"HTTP/1.1 ");
+    bytes.extend_from_slice(status.code().to_string().as_bytes());
+    bytes.push(b' ');
+    bytes.extend_from_slice(status.reason().as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    if is_final {
+        for field in response.headers.as_slice() {
+            let name = field.0.as_str();
+            if !matches!(name, "content-length" | "connection" | "transfer-encoding" | "keep-alive") {
+                push_field(&mut bytes, name.as_bytes(), field.1.as_bytes());
+            }
+        }
+    }
+    if let Some(date) = date {
+        let is_value = date.as_bytes().iter().all(|byte| *byte >= b' ' && *byte < 0x7f);
+        if is_value && !(is_final && response.headers.contains("date")) {
+            push_field(&mut bytes, b"date", date.as_bytes());
+        }
+    }
+    if status.allows_body() {
+        push_field(&mut bytes, b"content-length", length.to_string().as_bytes());
+    }
+    if !exchange.keeps_alive_after(response) {
+        push_field(&mut bytes, b"connection", b"close");
+    } else if exchange.version == Version::Http10 {
+        push_field(&mut bytes, b"connection", b"keep-alive");
+    }
+    bytes.extend_from_slice(b"\r\n");
+    if has_body && !exchange.is_head {
+        bytes.extend_from_slice(response.body.as_slice());
+    }
+    bytes
+}
+
+fn push_field(bytes: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(b": ");
+    bytes.extend_from_slice(value);
+    bytes.extend_from_slice(b"\r\n");
+}

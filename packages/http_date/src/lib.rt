@@ -1,0 +1,12 @@
+//! The dates of HTTP header fields such as `Date` and `Last-Modified` (RFC 9110, section 5.6.7).
+//!
+//! `format_http_date` writes the one form a sender may use, and `parse_http_date` reads the three
+//! forms a recipient has to take. Bad input is an `Err`, never a panic, and no function reads a
+//! clock or does IO.
+
+mod format;
+mod names;
+mod parse;
+
+pub use format::format_http_date;
+pub use parse::{parse_http_date, ParseError};

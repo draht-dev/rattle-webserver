@@ -1,0 +1,16 @@
+#![dialect(Rust)]
+
+//! An HTTP/1.1 server on a pool of threads.
+//!
+//! `Server::bind` opens the socket, and `Server::run` calls a handler, a function from a request to a
+//! response, for each request until a `Stopper` ends it. One thread serves one connection at a time.
+//! A client gets a deadline for each request, so a slow one can't hold a thread for long.
+//!
+//! A panic in Rattle ends the whole process, so a handler that panics takes the server down with it.
+
+mod config;
+mod connection;
+mod server;
+
+pub use config::Config;
+pub use server::{Server, Stopper};

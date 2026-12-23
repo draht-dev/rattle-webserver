@@ -1,0 +1,19 @@
+//! The wire format of HTTP/1.1 (RFC 9112) without a socket.
+//!
+//! `RequestDecoder` takes the bytes of a connection in pieces of any size and gives back whole
+//! requests. It refuses whatever two readers could understand in two ways, since that is how one
+//! request is smuggled inside another, and it holds every part to a limit. `encode_response` writes a
+//! response with the framing fields it needs. Bad input is an `Err`, never a panic, and no function
+//! does IO.
+
+mod body;
+mod decoder;
+mod encode;
+mod error;
+mod head;
+mod limits;
+
+pub use decoder::RequestDecoder;
+pub use encode::{encode_response, Exchange, CONTINUE};
+pub use error::DecodeError;
+pub use limits::Limits;

@@ -1,0 +1,15 @@
+use draht_dev__mime::{from_extension, from_path, OCTET_STREAM};
+
+pub fn run() {
+    assert_eq!(from_extension("html"), Some("text/html; charset=utf-8"));
+    assert_eq!(from_extension("HTML"), Some("text/html; charset=utf-8"));
+    assert_eq!(from_extension("nope"), None);
+    assert_eq!(from_path("/a.b/site.min.js"), "text/javascript; charset=utf-8");
+    assert_eq!(from_path("logo.PNG"), "image/png");
+    assert_eq!(from_path("/a.png/readme"), OCTET_STREAM);
+    assert_eq!(from_path("/a/.html"), OCTET_STREAM);
+    assert_eq!(from_path(".html"), OCTET_STREAM);
+    assert_eq!(from_path("a."), OCTET_STREAM);
+    assert_eq!(from_path(""), OCTET_STREAM);
+    println!("mime: ok");
+}

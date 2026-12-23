@@ -1,0 +1,122 @@
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use draht_dev__http::{Request, Response, StatusCode};
+
+use crate::config::Config;
+use crate::connection::{refuse, serve};
+
+/// A server that has its socket and serves nothing yet.
+pub struct Server {
+    listener: TcpListener,
+    address: SocketAddr,
+    config: Config,
+    stops: Arc<AtomicBool>,
+}
+
+/// Ends a server from another thread or from its handler.
+#[derive(Clone)]
+pub struct Stopper {
+    address: SocketAddr,
+    stops: Arc<AtomicBool>,
+}
+
+impl Stopper {
+    /// Tells the server to stop. It takes no new connection, finishes the requests that it is
+    /// reading or answering, and closes idle connections. `Server::run` then returns.
+    pub fn stop(&self) {
+        self.stops.store(true, Ordering::Release);
+        // The server waits for a connection, so give it one. If that fails, the next client does it.
+        let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+    }
+}
+
+impl Server {
+    /// Opens the socket at `address`, such as `127.0.0.1:8080`, or `0.0.0.0:8080` for every
+    /// interface. With port 0, Linux picks one, which `local_addr` tells.
+    pub fn bind(address: &str, config: Config) -> io::Result<Server> {
+        let listener = TcpListener::bind(address)?;
+        let address = listener.local_addr()?;
+        Ok(Server { listener, address, config, stops: Arc::new(AtomicBool::new(false)) })
+    }
+
+    /// The address of the socket.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// What ends this server.
+    pub fn stopper(&self) -> Stopper {
+        Stopper { address: reachable(self.address), stops: Arc::clone(&self.stops) }
+    }
+
+    /// Calls `handler` for each request until a `Stopper` ends the server, and returns once every
+    /// connection is closed. Several threads call it at once.
+    ///
+    /// The server answers what is no request itself, with the 4xx or 5xx code of its fault.
+    pub fn run<H>(self, handler: H)
+    where
+        H: Fn(&Request) -> Response + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        let (sender, receiver) = sync_channel::<TcpStream>(self.config.queue);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let count = if self.config.workers == 0 { 1 } else { self.config.workers };
+        let mut workers = Vec::new();
+        for _ in 0..count {
+            let config = self.config;
+            let handler = Arc::clone(&handler);
+            let receiver = Arc::clone(&receiver);
+            let stops = Arc::clone(&self.stops);
+            workers.push(thread::spawn(move || {
+                while let Some(stream) = next_connection(&receiver) {
+                    serve(stream, &config, &stops, &*handler);
+                }
+            }));
+        }
+
+        while !self.stops.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    if self.stops.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(TrySendError::Full(mut stream)) = sender.try_send(stream) {
+                        // A short time, since no one is accepted meanwhile.
+                        refuse(&mut stream, StatusCode::SERVICE_UNAVAILABLE, Duration::from_millis(100));
+                    }
+                }
+                // Such as too many open files, which pass once connections close.
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
+
+        // With the sender gone, each worker ends after the connections that still wait.
+        drop(sender);
+        for worker in workers {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The next connection, or `None` once the server stops and none waits. The lock is free again
+/// before the connection is served.
+fn next_connection(receiver: &Mutex<Receiver<TcpStream>>) -> Option<TcpStream> {
+    let receiver = receiver.lock().unwrap();
+    receiver.recv().ok()
+}
+
+/// Where a client on this machine reaches a socket bound to `address`, which may be every interface.
+fn reachable(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}

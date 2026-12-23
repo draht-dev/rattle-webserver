@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use draht_dev__http::StatusCode;
+
+/// Why the bytes of a connection are no request. After one, nothing says where the next request
+/// starts, so the connection has to be closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DecodeError {
+    /// A line ends with LF alone.
+    BareLineFeed,
+    /// The request line is no method, target, and version with one space between them.
+    InvalidRequestLine,
+    /// The version is not HTTP/1.x.
+    UnsupportedVersion,
+    /// The target is longer than its limit.
+    TargetTooLong,
+    /// A header or trailer line is no name, colon, and value, such as one that has a space before
+    /// the colon or that continues the line before it.
+    InvalidHeader,
+    /// The head or the trailers are longer than their limit, or have too many fields.
+    HeadTooLarge,
+    /// A request of HTTP/1.1 has no `Host`, or a request has two, or one that is no host.
+    InvalidHost,
+    /// `Content-Length` is no number.
+    InvalidContentLength,
+    /// The length of the body is given twice: two `Content-Length` fields, or one beside
+    /// `Transfer-Encoding`, or that field in HTTP/1.0.
+    AmbiguousLength,
+    /// `Transfer-Encoding` is anything but `chunked`.
+    UnsupportedTransferEncoding,
+    /// `Expect` is anything but `100-continue`.
+    UnsupportedExpectation,
+    /// A chunk has no valid size, or does not end where its size says.
+    InvalidChunk,
+    /// The body is longer than its limit.
+    BodyTooLarge,
+}
+
+impl DecodeError {
+    /// The status code to answer with.
+    pub fn status(self) -> StatusCode {
+        match self {
+            DecodeError::UnsupportedVersion => StatusCode::VERSION_NOT_SUPPORTED,
+            DecodeError::TargetTooLong => StatusCode::URI_TOO_LONG,
+            DecodeError::HeadTooLarge => StatusCode::HEADERS_TOO_LARGE,
+            DecodeError::UnsupportedTransferEncoding => StatusCode::NOT_IMPLEMENTED,
+            DecodeError::UnsupportedExpectation => StatusCode::EXPECTATION_FAILED,
+            DecodeError::BodyTooLarge => StatusCode::CONTENT_TOO_LARGE,
+            _ => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            DecodeError::BareLineFeed => "a line ends with LF alone",
+            DecodeError::InvalidRequestLine => "the request line is invalid",
+            DecodeError::UnsupportedVersion => "the version is not HTTP/1.x",
+            DecodeError::TargetTooLong => "the request target is too long",
+            DecodeError::InvalidHeader => "a header line is invalid",
+            DecodeError::HeadTooLarge => "the header fields are too large",
+            DecodeError::InvalidHost => "the request needs exactly one valid Host",
+            DecodeError::InvalidContentLength => "Content-Length is no number",
+            DecodeError::AmbiguousLength => "the length of the body is given twice",
+            DecodeError::UnsupportedTransferEncoding => "the transfer encoding is not chunked",
+            DecodeError::UnsupportedExpectation => "the expectation is not 100-continue",
+            DecodeError::InvalidChunk => "a chunk of the body is invalid",
+            DecodeError::BodyTooLarge => "the body is too large",
+        };
+        write!(f, "{}", text)
+    }
+}

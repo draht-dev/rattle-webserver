@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// How much of a request a decoder takes before it refuses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limits {
+    /// The bytes of the request line and the header fields together, and again of the trailers.
+    pub max_head_bytes: usize,
+    /// The number of header fields.
+    pub max_header_count: usize,
+    /// The bytes of the request target.
+    pub max_target_bytes: usize,
+    /// The bytes of the body, without what frames its chunks.
+    pub max_body_bytes: usize,
+}
+
+impl Limits {
+    /// 16 KiB for the head, 100 fields, 8 KiB for the target, and 1 MiB for the body.
+    pub fn standard() -> Limits {
+        Limits { max_head_bytes: 16_384, max_header_count: 100, max_target_bytes: 8_192, max_body_bytes: 1_048_576 }
+    }
+}

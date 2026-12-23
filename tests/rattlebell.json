@@ -1,0 +1,20 @@
+{
+  "name": "webserver_tests",
+  "version": "0.0.0",
+  "description": "The test program of every package of this repository.",
+  "license": "Apache-2.0",
+  "root": "src/main.rt",
+  "private": true,
+  "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "minimumReleaseAgeExclude": ["rattlebell__*"],
+  "dependencies": {
+    "draht_dev__http": { "path": "../packages/http" },
+    "draht_dev__http1": { "path": "../packages/http1" },
+    "draht_dev__http_date": { "path": "../packages/http_date" },
+    "draht_dev__http_server": { "path": "../packages/http_server" },
+    "draht_dev__mime": { "path": "../packages/mime" },
+    "draht_dev__router": { "path": "../packages/router" },
+    "draht_dev__static_files": { "path": "../packages/static_files" },
+    "rattlebell__datetime": "^0.1.0"
+  }
+}

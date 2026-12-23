@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use draht_dev__http::Method;
+use rattlebell__url::percent_decode;
+
+use crate::pattern::{is_closer, parse, same_shape, segments, PatternError, Piece};
+
+struct Route<T> {
+    method: Method,
+    pieces: Vec<Piece>,
+    value: T,
+}
+
+/// Routes and their values.
+///
+/// A look-up walks every route, so its time grows with their number and the length of the path.
+pub struct Router<T> {
+    routes: Vec<Route<T>>,
+}
+
+/// The values of the named segments of a path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Params {
+    entries: Vec<(String, String)>,
+}
+
+impl Params {
+    /// The value of `name`. That of a `:name` is decoded, and that of a `*name` is as the request
+    /// wrote it, since decoding it could make a `/` that separates nothing.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        for entry in &self.entries {
+            if entry.0.as_str() == name {
+                return Some(entry.1.as_str());
+            }
+        }
+        None
+    }
+
+    /// Every name with its value, in the order of the path.
+    pub fn as_slice(&self) -> &[(String, String)] {
+        self.entries.as_slice()
+    }
+}
+
+/// What a router found.
+pub enum Match<'a, T> {
+    /// The route that takes the request.
+    Found {
+        /// The value of the route.
+        value: &'a T,
+        /// The values of its named segments.
+        params: Params,
+    },
+    /// Routes take the path, but none the method: a 405, whose `Allow` lists `allowed`.
+    MethodNotAllowed {
+        /// The methods of those routes, each once, with `HEAD` where there is `GET`.
+        allowed: Vec<Method>,
+    },
+    /// No route takes the path: a 404.
+    NotFound,
+    /// The path has a broken escape, a segment that is not UTF-8, or a dot segment: a 400.
+    InvalidPath,
+}
+
+impl<T> Router<T> {
+    /// A router with no routes.
+    pub fn new() -> Router<T> {
+        Router { routes: Vec::new() }
+    }
+
+    /// Adds a route.
+    ///
+    /// In `pattern`, a segment `:name` takes any one segment that is not empty, and a last segment
+    /// `*name` takes the rest of the path, also an empty one: `/files/*path` takes `/files/` and not
+    /// `/files`. Any other segment stands for itself, written without escapes.
+    pub fn add(&mut self, method: Method, pattern: &str, value: T) -> Result<(), PatternError> {
+        let pieces = parse(pattern)?;
+        for route in &self.routes {
+            if route.method == method && same_shape(&route.pieces, &pieces) {
+                return Err(PatternError::Duplicate);
+            }
+        }
+        self.routes.push(Route { method, pieces, value });
+        Ok(())
+    }
+
+    /// The route for a method and a path as the request wrote it, without its query.
+    ///
+    /// Of several, the one with a literal at the first segment where they differ wins, whatever the
+    /// order they were added in. A `HEAD` takes the route of `GET` when no route of its own fits.
+    pub fn find(&self, method: &Method, path: &str) -> Match<'_, T> {
+        if !path.as_bytes().starts_with(b"/") {
+            return Match::NotFound;
+        }
+        let written = segments(path);
+        let mut decoded: Vec<String> = Vec::new();
+        for text in &written {
+            let segment = match percent_decode(*text) {
+                Ok(bytes) => String::from_utf8(bytes),
+                Err(_) => return Match::InvalidPath,
+            };
+            match segment {
+                Ok(segment) => {
+                    if segment.as_str() == "." || segment.as_str() == ".." {
+                        return Match::InvalidPath;
+                    }
+                    decoded.push(segment);
+                }
+                Err(_) => return Match::InvalidPath,
+            }
+        }
+
+        let mut allowed: Vec<Method> = Vec::new();
+        let mut best: Option<usize> = None;
+        let mut fallback: Option<usize> = None;
+        let mut index = 0;
+        while index < self.routes.len() {
+            let route = &self.routes[index];
+            if takes(&route.pieces, &decoded) {
+                if route.method == *method {
+                    best = Some(self.closer(best, index));
+                } else if *method == Method::Head && route.method == Method::Get {
+                    fallback = Some(self.closer(fallback, index));
+                }
+                add_once(&mut allowed, &route.method);
+                if route.method == Method::Get {
+                    add_once(&mut allowed, &Method::Head);
+                }
+            }
+            index += 1;
+        }
+        match best.or(fallback) {
+            Some(index) => {
+                let route = &self.routes[index];
+                Match::Found { value: &route.value, params: params(&route.pieces, path, &written, &decoded) }
+            }
+            None if allowed.is_empty() => Match::NotFound,
+            None => Match::MethodNotAllowed { allowed },
+        }
+    }
+
+    fn closer(&self, best: Option<usize>, index: usize) -> usize {
+        match best {
+            Some(best) if !is_closer(&self.routes[index].pieces, &self.routes[best].pieces) => best,
+            _ => index,
+        }
+    }
+}
+
+fn add_once(methods: &mut Vec<Method>, method: &Method) {
+    for known in methods.iter() {
+        if *known == *method {
+            return;
+        }
+    }
+    methods.push(method.clone());
+}
+
+fn takes(pieces: &[Piece], segments: &[String]) -> bool {
+    let mut index = 0;
+    while index < pieces.len() {
+        if index >= segments.len() {
+            return false;
+        }
+        match &pieces[index] {
+            Piece::Literal(text) => {
+                if text.as_str() != segments[index].as_str() {
+                    return false;
+                }
+            }
+            Piece::Param(_) => {
+                if segments[index].is_empty() {
+                    return false;
+                }
+            }
+            Piece::Rest(_) => return true,
+        }
+        index += 1;
+    }
+    index == segments.len()
+}
+
+fn params(pieces: &[Piece], path: &str, written: &[&str], decoded: &[String]) -> Params {
+    let mut entries = Vec::new();
+    // Where the segment starts in the path, after the first `/`.
+    let mut start = 1;
+    let mut index = 0;
+    while index < pieces.len() {
+        match &pieces[index] {
+            Piece::Literal(_) => {}
+            Piece::Param(name) => entries.push((name.clone(), decoded[index].clone())),
+            Piece::Rest(name) => entries.push((name.clone(), String::from(&path[start..path.len()]))),
+        }
+        start += written[index].len() + 1;
+        index += 1;
+    }
+    Params { entries }
+}

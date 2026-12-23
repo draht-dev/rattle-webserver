@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::chars::first_non_token;
+
+/// The method of a request (RFC 9110, section 9). Methods are case-sensitive, so `get` is an
+/// `Extension` and not `Get`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    /// `GET`
+    Get,
+    /// `HEAD`
+    Head,
+    /// `POST`
+    Post,
+    /// `PUT`
+    Put,
+    /// `DELETE`
+    Delete,
+    /// `CONNECT`
+    Connect,
+    /// `OPTIONS`
+    Options,
+    /// `TRACE`
+    Trace,
+    /// `PATCH` (RFC 5789)
+    Patch,
+    /// Any other token.
+    Extension(ExtensionMethod),
+}
+
+/// The name of a method that `Method` has no variant for. Only `Method::parse` makes one, so it is
+/// always a token.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExtensionMethod(String);
+
+impl ExtensionMethod {
+    /// The name as written.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// A text that is no method: it is empty, or holds a byte that no token takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InvalidMethod {
+    /// The position of the first such byte, or 0 for the empty text.
+    pub offset: usize,
+}
+
+impl fmt::Display for InvalidMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the method is no token at offset {}", self.offset)
+    }
+}
+
+impl Method {
+    /// The method written as `text`.
+    pub fn parse(text: &str) -> Result<Method, InvalidMethod> {
+        Ok(match text {
+            "GET" => Method::Get,
+            "HEAD" => Method::Head,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "DELETE" => Method::Delete,
+            "CONNECT" => Method::Connect,
+            "OPTIONS" => Method::Options,
+            "TRACE" => Method::Trace,
+            "PATCH" => Method::Patch,
+            _ => {
+                if text.is_empty() {
+                    return Err(InvalidMethod { offset: 0 });
+                }
+                if let Some(offset) = first_non_token(text.as_bytes()) {
+                    return Err(InvalidMethod { offset });
+                }
+                Method::Extension(ExtensionMethod(String::from(text)))
+            }
+        })
+    }
+
+    /// The method as a request line writes it.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Connect => "CONNECT",
+            Method::Options => "OPTIONS",
+            Method::Trace => "TRACE",
+            Method::Patch => "PATCH",
+            Method::Extension(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}

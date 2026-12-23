@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+
+use draht_dev__http::{Headers, Request};
+
+use crate::body::{chunk_size, framing, Framing};
+use crate::error::DecodeError;
+use crate::head::{parse_field, parse_head};
+use crate::limits::Limits;
+
+/// The longest line with the size of a chunk, its extension included.
+const MAX_CHUNK_LINE: usize = 256;
+
+/// What the next bytes are.
+#[derive(Clone, Copy)]
+enum Stage {
+    Head,
+    /// The rest of a body of known length.
+    Body { left: usize },
+    ChunkSize,
+    ChunkData { left: usize },
+    /// The CRLF after the data of a chunk.
+    ChunkEnd,
+    /// Trailer lines, of which `read` bytes have passed.
+    Trailers { read: usize },
+}
+
+/// Turns the bytes of one connection into requests.
+///
+/// Give it bytes with `feed`, in pieces of any size, then call `next` until it answers `Ok(None)`,
+/// which means that it needs more. Requests that arrive together come out one after the other. It
+/// keeps at most the limits and one `feed` in memory, if `next` is called after each.
+pub struct RequestDecoder {
+    limits: Limits,
+    buffer: Vec<u8>,
+    /// Where the bytes start that no stage has used.
+    start: usize,
+    /// How far the search for the end of a line or a head has come, at least `start`.
+    scanned: usize,
+    stage: Stage,
+    /// The request whose body is being read.
+    pending: Option<Request>,
+    owes_continue: bool,
+    failure: Option<DecodeError>,
+}
+
+impl RequestDecoder {
+    /// A decoder for a new connection.
+    pub fn new(limits: Limits) -> RequestDecoder {
+        RequestDecoder {
+            limits,
+            buffer: Vec::new(),
+            start: 0,
+            scanned: 0,
+            stage: Stage::Head,
+            pending: None,
+            owes_continue: false,
+            failure: None,
+        }
+    }
+
+    /// Takes the next bytes of the connection.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        // Moving the rest only once more than half is used keeps the work linear.
+        if self.start > self.buffer.len() / 2 {
+            let rest = self.buffer[self.start..self.buffer.len()].to_vec();
+            self.buffer = rest;
+            self.scanned -= self.start;
+            self.start = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The next whole request, or `None` when it needs more bytes. After an error, each call gives
+    /// that error again.
+    ///
+    /// The body of a chunked request comes joined, with a `Content-Length` in place of its
+    /// `Transfer-Encoding`, and its trailers are checked and dropped.
+    pub fn next(&mut self) -> Result<Option<Request>, DecodeError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let answer = self.advance();
+        if let Err(error) = &answer {
+            self.failure = Some(*error);
+            self.pending = None;
+        }
+        answer
+    }
+
+    /// Whether nothing of a next request has arrived, so the connection can be closed without
+    /// cutting one off.
+    pub fn is_idle(&self) -> bool {
+        self.pending.is_none() && self.start == self.buffer.len()
+    }
+
+    /// Whether the client waits for `100 Continue` before it sends the body. True once per request,
+    /// after a `next` that gave `None`.
+    pub fn take_continue(&mut self) -> bool {
+        let owes = self.owes_continue && self.pending.is_some();
+        self.owes_continue = false;
+        owes
+    }
+
+    fn advance(&mut self) -> Result<Option<Request>, DecodeError> {
+        loop {
+            match self.stage {
+                Stage::Head => {
+                    let end = match self.find_head()? {
+                        Some(end) => end,
+                        None => return Ok(None),
+                    };
+                    // `end` is after the empty line, whose CRLF the head leaves out.
+                    let request = parse_head(&self.buffer[self.start..end - 2], &self.limits)?;
+                    self.use_up_to(end);
+                    self.stage = match framing(&request, self.limits.max_body_bytes)? {
+                        Framing::Length(left) => Stage::Body { left },
+                        Framing::Chunked => Stage::ChunkSize,
+                    };
+                    self.owes_continue = request.headers.contains("expect");
+                    self.pending = Some(request);
+                }
+                Stage::Body { left } => {
+                    let left = self.move_to_body(left);
+                    if left > 0 {
+                        self.stage = Stage::Body { left };
+                        return Ok(None);
+                    }
+                    return Ok(self.finish());
+                }
+                Stage::ChunkSize => {
+                    let (first, last) = match self.take_line(MAX_CHUNK_LINE, DecodeError::InvalidChunk)? {
+                        Some(line) => line,
+                        None => return Ok(None),
+                    };
+                    let read = self.pending.as_ref().map_or(0, |request| request.body.len());
+                    let room = self.limits.max_body_bytes - read;
+                    let size = chunk_size(&self.buffer[first..last], room)?;
+                    self.stage = if size == 0 { Stage::Trailers { read: 0 } } else { Stage::ChunkData { left: size } };
+                }
+                Stage::ChunkData { left } => {
+                    let left = self.move_to_body(left);
+                    if left > 0 {
+                        self.stage = Stage::ChunkData { left };
+                        return Ok(None);
+                    }
+                    self.stage = Stage::ChunkEnd;
+                }
+                Stage::ChunkEnd => {
+                    let rest = &self.buffer[self.start..self.buffer.len()];
+                    if rest.len() < 2 {
+                        if rest.len() == 1 && rest[0] != b'\r' {
+                            return Err(DecodeError::InvalidChunk);
+                        }
+                        return Ok(None);
+                    }
+                    if rest[0] != b'\r' || rest[1] != b'\n' {
+                        return Err(DecodeError::InvalidChunk);
+                    }
+                    let end = self.start + 2;
+                    self.use_up_to(end);
+                    self.stage = Stage::ChunkSize;
+                }
+                Stage::Trailers { read } => {
+                    let room = self.limits.max_head_bytes - read;
+                    let (first, last) = match self.take_line(room, DecodeError::HeadTooLarge)? {
+                        Some(line) => line,
+                        None => return Ok(None),
+                    };
+                    if first == last {
+                        self.frame_by_length();
+                        return Ok(self.finish());
+                    }
+                    let mut dropped = Headers::new();
+                    parse_field(&self.buffer[first..last], &mut dropped)?;
+                    self.stage = Stage::Trailers { read: read + (last - first) + 2 };
+                }
+            }
+        }
+    }
+
+    /// The position after the empty line that ends the head, once it is there. Skips empty lines
+    /// before the request line, as RFC 9112, section 2.2, asks.
+    fn find_head(&mut self) -> Result<Option<usize>, DecodeError> {
+        while self.buffer[self.start..self.buffer.len()].starts_with(b"\r\n") {
+            let after = self.start + 2;
+            self.use_up_to(after);
+        }
+        while self.scanned < self.buffer.len() {
+            let index = self.scanned;
+            if index - self.start >= self.limits.max_head_bytes {
+                return Err(DecodeError::HeadTooLarge);
+            }
+            if self.buffer[index] == b'\n' {
+                if index == self.start || self.buffer[index - 1] != b'\r' {
+                    return Err(DecodeError::BareLineFeed);
+                }
+                if index - self.start >= 3 && self.buffer[index - 2] == b'\n' {
+                    return Ok(Some(index + 1));
+                }
+            }
+            self.scanned += 1;
+        }
+        Ok(None)
+    }
+
+    /// Uses the next line, and gives where it starts and ends without its CRLF. One longer than
+    /// `limit`, its CRLF included, is the error `too_long`.
+    fn take_line(&mut self, limit: usize, too_long: DecodeError) -> Result<Option<(usize, usize)>, DecodeError> {
+        while self.scanned < self.buffer.len() {
+            let index = self.scanned;
+            if index - self.start >= limit {
+                return Err(too_long);
+            }
+            if self.buffer[index] == b'\n' {
+                if index == self.start || self.buffer[index - 1] != b'\r' {
+                    return Err(DecodeError::BareLineFeed);
+                }
+                let first = self.start;
+                self.use_up_to(index + 1);
+                return Ok(Some((first, index - 1)));
+            }
+            self.scanned += 1;
+        }
+        Ok(None)
+    }
+
+    /// Moves up to `left` bytes to the body, and gives how many are still missing.
+    fn move_to_body(&mut self, left: usize) -> usize {
+        let ready = self.buffer.len() - self.start;
+        let count = if ready < left { ready } else { left };
+        let end = self.start + count;
+        if let Some(request) = &mut self.pending {
+            request.body.extend_from_slice(&self.buffer[self.start..end]);
+        }
+        self.use_up_to(end);
+        left - count
+    }
+
+    /// Names the length of a joined body, since its chunks are gone.
+    fn frame_by_length(&mut self) {
+        if let Some(request) = &mut self.pending {
+            let length = request.body.len().to_string();
+            request.headers.remove("transfer-encoding");
+            // Digits are a valid value, so there is no error to report.
+            let _ = request.headers.set("content-length", length.as_str());
+        }
+    }
+
+    fn finish(&mut self) -> Option<Request> {
+        self.stage = Stage::Head;
+        self.owes_continue = false;
+        self.pending.take()
+    }
+
+    fn use_up_to(&mut self, end: usize) {
+        self.start = end;
+        self.scanned = end;
+    }
+}

@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+/// The type of bytes nothing is known of, which a browser saves and does not show.
+pub const OCTET_STREAM: &str = "application/octet-stream";
+
+/// The media type of an extension without its dot, in any case: `html` gives
+/// `text/html; charset=utf-8`. `None` for one the table does not hold.
+pub fn from_extension(extension: &str) -> Option<&'static str> {
+    let lower = extension.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "ics" => "text/calendar; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "xml" => "application/xml",
+        "atom" => "application/atom+xml",
+        "rss" => "application/rss+xml",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => return None,
+    })
+}
+
+/// The media type of a path or a file name by what follows the last dot of its last segment, or
+/// `OCTET_STREAM`. A name that only starts with a dot, such as `.html`, has no extension.
+pub fn from_path(path: &str) -> &'static str {
+    let bytes = path.as_bytes();
+    let mut index = bytes.len();
+    while index > 0 {
+        let byte = bytes[index - 1];
+        if byte == b'/' {
+            return OCTET_STREAM;
+        }
+        if byte == b'.' {
+            if index < 2 || bytes[index - 2] == b'/' {
+                return OCTET_STREAM;
+            }
+            return from_extension(&path[index..bytes.len()]).unwrap_or(OCTET_STREAM);
+        }
+        index -= 1;
+    }
+    OCTET_STREAM
+}

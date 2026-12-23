@@ -1,0 +1,248 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use draht_dev__http::{Method, Request, Response, StatusCode};
+use draht_dev__http_server::{Config, Server};
+
+/// Needs the loopback interface.
+pub fn run() {
+    let mut config = Config::standard();
+    config.workers = 8;
+    config.idle_timeout = Duration::from_millis(1500);
+    config.request_timeout = Duration::from_millis(1500);
+    config.max_requests = 50;
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let address = server.local_addr();
+    let stopper = server.stopper();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let running = thread::spawn(move || {
+        server.run(move |request| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            answer(request)
+        })
+    });
+
+    exchanges(address);
+    let before = calls.load(Ordering::Acquire);
+    refusals(address);
+    assert_eq!(calls.load(Ordering::Acquire), before);
+    deadlines(address);
+    many_clients(address);
+    big_bodies(address);
+
+    // A request that is being answered is finished, and an idle connection is closed.
+    let mut idle = connect(address);
+    let slow = thread::spawn(move || talk(address, b"GET /slow HTTP/1.1\r\nHost: a\r\n\r\n"));
+    thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    stopper.stop();
+    running.join().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(1400));
+    assert!(slow.join().unwrap().ends_with("connection: close\r\n\r\nslow"));
+    let mut rest = Vec::new();
+    assert_eq!(idle.read_to_end(&mut rest).unwrap(), 0);
+    assert!(TcpStream::connect(address).is_err());
+
+    overload();
+    println!("http_server: ok");
+}
+
+fn answer(request: &Request) -> Response {
+    match request.path() {
+        "/slow" => {
+            thread::sleep(Duration::from_millis(400));
+            Response::text(StatusCode::OK, "slow")
+        }
+        "/big" => {
+            let mut response = Response::new(StatusCode::OK);
+            response.body = vec![b'x'; 5_000_000];
+            response
+        }
+        "/echo" => {
+            let mut response = Response::new(StatusCode::OK);
+            response.body = request.body.clone();
+            response
+        }
+        _ => Response::text(StatusCode::OK, &format!("{} {}", request.method, request.path())),
+    }
+}
+
+fn connect(address: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream
+}
+
+/// All that the server sends for `bytes` until it closes.
+fn talk(address: SocketAddr, bytes: &[u8]) -> String {
+    let mut stream = connect(address);
+    stream.write_all(bytes).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    String::from_utf8(answer).unwrap()
+}
+
+/// Reads until the bytes end with `end`.
+fn read_until(stream: &mut TcpStream, end: &str) -> String {
+    let mut answer: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while !answer.ends_with(end.as_bytes()) {
+        let count = stream.read(&mut buffer).unwrap();
+        assert!(count > 0);
+        answer.extend_from_slice(&buffer[0..count]);
+    }
+    String::from_utf8(answer).unwrap()
+}
+
+fn exchanges(address: SocketAddr) {
+    // Two requests on one connection, the second in pieces.
+    let mut stream = connect(address);
+    stream.write_all(b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    let first = read_until(&mut stream, "GET /1");
+    assert!(first.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(first.contains(" GMT\r\n"));
+    assert!(!first.contains("connection:"));
+    for piece in ["GET /2 HT", "TP/1.1\r\nHo", "st: a\r\nConnection: close\r", "\n\r\n"] {
+        stream.write_all(piece.as_bytes()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).unwrap();
+    assert!(String::from_utf8(rest).unwrap().ends_with("connection: close\r\n\r\nGET /2"));
+
+    // Requests that are sent at once are answered in order.
+    let both = talk(address, b"GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.0\r\n\r\n");
+    assert!(both.find("GET /a").unwrap() < both.find("GET /b").unwrap());
+
+    let head = talk(address, b"HEAD /1 HTTP/1.0\r\n\r\n");
+    assert!(head.contains("content-length: 7\r\n") && head.ends_with("\r\n\r\n"));
+
+    let mut stream = connect(address);
+    stream.write_all(b"POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n").unwrap();
+    assert_eq!(read_until(&mut stream, "\r\n\r\n"), "HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(b"body").unwrap();
+    assert!(read_until(&mut stream, "body").starts_with("HTTP/1.1 200 OK"));
+
+    // The connection closes after its share of requests.
+    let mut bytes = Vec::new();
+    for _ in 0..60 {
+        bytes.extend_from_slice(b"GET /n HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+    assert_eq!(talk(address, &bytes).matches("GET /n").count(), 50);
+}
+
+fn refusals(address: SocketAddr) {
+    let cases: [(&[u8], &str); 5] = [
+        (b"nonsense\r\n\r\n", "400 Bad Request"),
+        (b"GET / HTTP/3.0\r\n\r\n", "505 HTTP Version Not Supported"),
+        (b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n\r\n", "413 Content Too Large"),
+        (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", "501 Not Implemented"),
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "400 Bad Request",
+        ),
+    ];
+    for (bytes, status) in cases {
+        let answer = talk(address, bytes);
+        assert!(answer.starts_with(&format!("HTTP/1.1 {}\r\n", status)));
+        assert!(answer.contains("connection: close\r\n"));
+    }
+    // The answer arrives although the client still sends.
+    let mut flood = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n\r\n".to_vec();
+    flood.extend_from_slice(&vec![b'x'; 100_000]);
+    assert!(talk(address, &flood).starts_with("HTTP/1.1 413"));
+}
+
+fn deadlines(address: SocketAddr) {
+    // A byte now and then doesn't extend the deadline of a request.
+    let started = Instant::now();
+    let mut slow = connect(address);
+    for byte in b"GET / HTTP/1.1\r\n" {
+        if slow.write_all(&[*byte]).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut answer = Vec::new();
+    let _ = slow.read_to_end(&mut answer);
+    assert!(answer.starts_with(b"HTTP/1.1 408 Request Timeout\r\n"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // An idle connection closes with no answer.
+    let mut idle = connect(address);
+    let mut nothing = Vec::new();
+    assert_eq!(idle.read_to_end(&mut nothing).unwrap(), 0);
+}
+
+fn many_clients(address: SocketAddr) {
+    let mut clients = Vec::new();
+    for client in 0..24 {
+        clients.push(thread::spawn(move || {
+            for turn in 0..10 {
+                let path = format!("/{}/{}", client, turn);
+                let bytes = format!("GET {} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", path);
+                assert!(talk(address, bytes.as_bytes()).ends_with(&format!("\r\n\r\nGET {}", path)));
+            }
+        }));
+    }
+    for client in clients {
+        client.join().unwrap();
+    }
+}
+
+fn big_bodies(address: SocketAddr) {
+    let big = talk(address, b"GET /big HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    assert_eq!(big.len() - big.find("\r\n\r\n").unwrap() - 4, 5_000_000);
+
+    let mut upload = b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 1000000\r\n\r\n".to_vec();
+    upload.extend_from_slice(&vec![b'y'; 1_000_000]);
+    let echo = talk(address, &upload);
+    assert_eq!(echo.len() - echo.find("\r\n\r\n").unwrap() - 4, 1_000_000);
+
+    // A client that leaves before its answer does no harm.
+    for _ in 0..5 {
+        let mut stream = connect(address);
+        stream.write_all(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    }
+    assert!(talk(address, b"GET /x HTTP/1.0\r\n\r\n").ends_with("GET /x"));
+}
+
+/// With one thread and one place to wait, some of many clients are turned away and none hangs.
+fn overload() {
+    let mut config = Config::standard();
+    config.workers = 1;
+    config.queue = 1;
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let address = server.local_addr();
+    let stopper = server.stopper();
+    let running = thread::spawn(move || server.run(answer));
+    let mut clients = Vec::new();
+    for _ in 0..12 {
+        clients.push(thread::spawn(move || {
+            let mut stream = connect(address);
+            let _ = stream.write_all(b"GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            answer
+        }));
+    }
+    let mut served = 0;
+    let mut refused = 0;
+    for client in clients {
+        let answer = client.join().unwrap();
+        if answer.starts_with(b"HTTP/1.1 200") {
+            served += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(served >= 1 && refused >= 1);
+    stopper.stop();
+    running.join().unwrap();
+    let _ = Method::Get;
+}

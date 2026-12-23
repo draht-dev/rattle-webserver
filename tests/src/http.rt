@@ -1,0 +1,112 @@
+use draht_dev__http::{
+    HeaderError, HeaderValue, Headers, InvalidMethod, InvalidStatus, InvalidTarget, Method, Request, Response,
+    StatusCode, Target, TargetForm,
+};
+
+pub fn run() {
+    methods();
+    statuses();
+    headers();
+    targets();
+    messages();
+    println!("http: ok");
+}
+
+fn methods() {
+    for name in ["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH", "PROPFIND", "get"] {
+        assert_eq!(Method::parse(name).unwrap().as_str(), name);
+    }
+    assert_eq!(Method::parse("GET"), Ok(Method::Get));
+    assert!(Method::parse("get") != Ok(Method::Get));
+    assert_eq!(Method::parse(""), Err(InvalidMethod { offset: 0 }));
+    assert_eq!(Method::parse("GE T"), Err(InvalidMethod { offset: 2 }));
+    assert_eq!(Method::parse("GET\r\n"), Err(InvalidMethod { offset: 3 }));
+}
+
+fn statuses() {
+    assert_eq!(StatusCode::new(404), Ok(StatusCode::NOT_FOUND));
+    assert_eq!(StatusCode::new(99), Err(InvalidStatus { code: 99 }));
+    assert_eq!(StatusCode::new(600), Err(InvalidStatus { code: 600 }));
+    assert_eq!(StatusCode::NOT_FOUND.reason(), "Not Found");
+    assert_eq!(StatusCode::new(599).unwrap().reason(), "");
+    assert!(StatusCode::OK.allows_body());
+    assert!(!StatusCode::NO_CONTENT.allows_body());
+    assert!(!StatusCode::NOT_MODIFIED.allows_body());
+    assert!(!StatusCode::CONTINUE.allows_body());
+}
+
+fn headers() {
+    let mut headers = Headers::new();
+    assert!(headers.is_empty());
+    headers.append("Accept", "text/html").unwrap();
+    headers.append("ACCEPT", "  text/plain\t").unwrap();
+    headers.append("Connection", "keep-alive, , Upgrade").unwrap();
+    assert_eq!(headers.len(), 3);
+    assert_eq!(headers.get_str("accept"), Some("text/html"));
+    assert_eq!(headers.get_all("Accept").len(), 2);
+    assert_eq!(headers.get_all("Accept")[1].as_str(), Some("text/plain"));
+    assert!(headers.has_token("connection", "upgrade"));
+    assert!(headers.has_token("connection", "KEEP-ALIVE"));
+    assert!(!headers.has_token("connection", "keep"));
+    assert!(!headers.has_token("connection", ""));
+
+    headers.set("accept", "*/*").unwrap();
+    assert_eq!(headers.get_all("accept").len(), 1);
+    assert!(headers.remove("Accept"));
+    assert!(!headers.remove("Accept"));
+    assert_eq!(headers.len(), 1);
+
+    // No value can start a header line of its own.
+    assert_eq!(headers.append("x", "a\r\nSet-Cookie: b"), Err(HeaderError::InvalidValueByte { offset: 1 }));
+    assert_eq!(headers.set("connection", "a\nb"), Err(HeaderError::InvalidValueByte { offset: 1 }));
+    assert_eq!(headers.append("x", "a\0"), Err(HeaderError::InvalidValueByte { offset: 1 }));
+    assert_eq!(headers.append("x y", "a"), Err(HeaderError::InvalidNameByte { offset: 1 }));
+    assert_eq!(headers.append("x:", "a"), Err(HeaderError::InvalidNameByte { offset: 1 }));
+    assert_eq!(headers.append("", "a"), Err(HeaderError::EmptyName));
+    assert_eq!(headers.len(), 1);
+
+    let latin = HeaderValue::from_bytes(&[b'a', 0xe9]).unwrap();
+    assert_eq!(latin.as_str(), None);
+    assert_eq!(latin.as_bytes(), &[b'a', 0xe9]);
+}
+
+fn targets() {
+    let origin = Target::parse("/a%20b/c?x=1?y").unwrap();
+    assert_eq!(origin.form(), TargetForm::Origin);
+    assert_eq!(origin.path(), "/a%20b/c");
+    assert_eq!(origin.query(), Some("x=1?y"));
+    assert_eq!(origin.as_str(), "/a%20b/c?x=1?y");
+    assert_eq!(Target::parse("/").unwrap().query(), None);
+    assert_eq!(Target::parse("/?").unwrap().query(), Some(""));
+
+    let absolute = Target::parse("HTTP://example.com:80/a?b").unwrap();
+    assert_eq!(absolute.form(), TargetForm::Absolute);
+    assert_eq!(absolute.path(), "/a");
+    assert_eq!(absolute.query(), Some("b"));
+    assert_eq!(Target::parse("https://example.com").unwrap().path(), "/");
+    assert_eq!(Target::parse("https://example.com?q").unwrap().path(), "/");
+
+    assert_eq!(Target::parse("*").unwrap().form(), TargetForm::Asterisk);
+    assert_eq!(Target::parse_authority("example.com:443").unwrap().form(), TargetForm::Authority);
+    assert_eq!(Target::parse(""), Err(InvalidTarget::Empty));
+    assert_eq!(Target::parse("a/b"), Err(InvalidTarget::UnknownForm));
+    assert_eq!(Target::parse("http://"), Err(InvalidTarget::UnknownForm));
+    assert_eq!(Target::parse("http:///a"), Err(InvalidTarget::UnknownForm));
+    assert_eq!(Target::parse("/a b"), Err(InvalidTarget::InvalidByte { offset: 2 }));
+    assert_eq!(Target::parse("/a#b"), Err(InvalidTarget::InvalidByte { offset: 2 }));
+    assert_eq!(Target::parse("/\u{e9}"), Err(InvalidTarget::InvalidByte { offset: 1 }));
+}
+
+fn messages() {
+    let mut request = Request::new(Method::Get, Target::parse("/a?b").unwrap());
+    assert_eq!(request.path(), "/a");
+    assert_eq!(request.query(), Some("b"));
+    request.body = vec![0xff];
+    assert_eq!(request.body_str(), None);
+
+    let response = Response::text(StatusCode::OK, "hi").with_header("X-A", "1").unwrap();
+    assert_eq!(response.headers.get_str("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(response.headers.get_str("x-a"), Some("1"));
+    assert_eq!(response.body.as_slice(), b"hi");
+    assert!(Response::new(StatusCode::OK).with_header("a", "\n").is_err());
+}

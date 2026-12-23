@@ -1,0 +1,11 @@
+{
+  "name": "draht_dev__http_date",
+  "version": "0.1.0",
+  "description": "The dates of HTTP header fields: writes the fixed form of RFC 9110 and reads all three forms a recipient has to take.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["http", "date", "rfc9110", "last-modified"],
+  "dependencies": {
+    "rattlebell__datetime": "^0.1.0"
+  }
+}

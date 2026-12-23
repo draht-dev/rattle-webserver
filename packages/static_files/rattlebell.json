@@ -1,0 +1,15 @@
+{
+  "name": "draht_dev__static_files",
+  "version": "0.1.0",
+  "description": "Answers HTTP requests with the files of one folder, and with nothing outside it: index pages, media types, and If-Modified-Since.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["http", "static", "files", "web"],
+  "dependencies": {
+    "draht_dev__http": { "path": "../http", "version": "^0.1.0" },
+    "draht_dev__http_date": { "path": "../http_date", "version": "^0.1.0" },
+    "draht_dev__mime": { "path": "../mime", "version": "^0.1.0" },
+    "rattlebell__datetime": "^0.1.0",
+    "rattlebell__url": "^0.1.0"
+  }
+}

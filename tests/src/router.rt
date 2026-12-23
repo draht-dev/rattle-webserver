@@ -1,0 +1,73 @@
+use draht_dev__http::Method;
+use draht_dev__router::{Match, PatternError, Router};
+
+pub fn run() {
+    let mut router: Router<&'static str> = Router::new();
+    router.add(Method::Get, "/", "home").unwrap();
+    router.add(Method::Get, "/users/:id", "user").unwrap();
+    router.add(Method::Get, "/users/me", "me").unwrap();
+    router.add(Method::Delete, "/users/:id", "delete").unwrap();
+    router.add(Method::Get, "/users/:id/posts/:post", "post").unwrap();
+    router.add(Method::Get, "/files/*path", "files").unwrap();
+    router.add(Method::Get, "/files/list", "list").unwrap();
+    router.add(Method::Head, "/files/list", "list head").unwrap();
+    router.add(Method::Post, "/caf\u{e9}", "cafe").unwrap();
+
+    assert_eq!(show(&router, Method::Get, "/"), "home");
+    assert_eq!(show(&router, Method::Get, "/users/7"), "user id=7");
+    assert_eq!(show(&router, Method::Get, "/users/me"), "me");
+    assert_eq!(show(&router, Method::Delete, "/users/me"), "delete id=me");
+    assert_eq!(show(&router, Method::Get, "/users/7/posts/9"), "post id=7 post=9");
+    assert_eq!(show(&router, Method::Post, "/caf%C3%A9"), "cafe");
+
+    // An escaped slash stays inside its segment, and the rest of a path stays as written.
+    assert_eq!(show(&router, Method::Get, "/users/a%2Fb"), "user id=a/b");
+    assert_eq!(show(&router, Method::Get, "/files/a/b%20c"), "files path=a/b%20c");
+    assert_eq!(show(&router, Method::Get, "/files/"), "files path=");
+    assert_eq!(show(&router, Method::Get, "/files/list"), "list");
+    assert_eq!(show(&router, Method::Get, "/files/list/x"), "files path=list/x");
+
+    assert_eq!(show(&router, Method::Head, "/users/7"), "user id=7");
+    assert_eq!(show(&router, Method::Head, "/files/list"), "list head");
+
+    for path in ["/files", "/users", "/users/", "/users/7/", "//", "/Users/7", "*", "", "users/7"] {
+        assert_eq!(show(&router, Method::Get, path), "404");
+    }
+    assert_eq!(show(&router, Method::Put, "/users/7"), "405 GET HEAD DELETE");
+    assert_eq!(show(&router, Method::Get, "/caf%C3%A9"), "405 POST");
+    for path in ["/users/%", "/users/%zz", "/users/%ff", "/files/../etc", "/files/%2e%2E/etc", "/files/."] {
+        assert_eq!(show(&router, Method::Get, path), "400");
+    }
+
+    assert_eq!(router.add(Method::Get, "/users/:name", ""), Err(PatternError::Duplicate));
+    assert_eq!(router.add(Method::Get, "a", ""), Err(PatternError::NoLeadingSlash));
+    assert_eq!(router.add(Method::Get, "", ""), Err(PatternError::NoLeadingSlash));
+    assert_eq!(router.add(Method::Get, "/a/:", ""), Err(PatternError::InvalidName { segment: 1 }));
+    assert_eq!(router.add(Method::Get, "/:a-b", ""), Err(PatternError::InvalidName { segment: 0 }));
+    assert_eq!(router.add(Method::Get, "/:a/:a", ""), Err(PatternError::RepeatedName { segment: 1 }));
+    assert_eq!(router.add(Method::Get, "/*a/b", ""), Err(PatternError::RestNotLast { segment: 0 }));
+    println!("router: ok");
+}
+
+fn show(router: &Router<&'static str>, method: Method, path: &str) -> String {
+    match router.find(&method, path) {
+        Match::Found { value, params } => {
+            let mut text = String::from(*value);
+            for entry in params.as_slice() {
+                text.push_str(&format!(" {}={}", entry.0, entry.1));
+                assert_eq!(params.get(&entry.0), Some(entry.1.as_str()));
+            }
+            assert_eq!(params.get("missing"), None);
+            text
+        }
+        Match::MethodNotAllowed { allowed } => {
+            let mut text = String::from("405");
+            for method in &allowed {
+                text.push_str(&format!(" {}", method));
+            }
+            text
+        }
+        Match::NotFound => String::from("404"),
+        Match::InvalidPath => String::from("400"),
+    }
+}

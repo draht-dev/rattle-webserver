@@ -1,0 +1,40 @@
+use std::time::Duration;
+
+use draht_dev__http1::Limits;
+
+/// How a server treats its connections.
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    /// How many threads serve connections, and so how many connections are served at once. 0 counts
+    /// as 1.
+    pub workers: usize,
+    /// About how many accepted connections may wait for a thread. Further ones get a 503.
+    pub queue: usize,
+    /// How long a connection may stay open with no request on it.
+    pub idle_timeout: Duration,
+    /// How long a client may take from the first byte of a request to its last.
+    pub request_timeout: Duration,
+    /// How long a client may take to receive one response.
+    pub write_timeout: Duration,
+    /// How many requests one connection may send before the server closes it, so that the others get
+    /// a turn. 0 counts as 1.
+    pub max_requests: usize,
+    /// How large a request may be.
+    pub limits: Limits,
+}
+
+impl Config {
+    /// 64 threads, 256 waiting connections, 5 s idle, 15 s for a request, 30 s for a response, 1000
+    /// requests for each connection, and `Limits::standard`.
+    pub fn standard() -> Config {
+        Config {
+            workers: 64,
+            queue: 256,
+            idle_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(15),
+            write_timeout: Duration::from_secs(30),
+            max_requests: 1000,
+            limits: Limits::standard(),
+        }
+    }
+}

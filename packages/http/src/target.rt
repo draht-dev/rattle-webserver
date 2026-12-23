@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// The form of a request target (RFC 9112, section 3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetForm {
+    /// A path with an optional query, as in `/a?b=1`: the usual form.
+    Origin,
+    /// A whole `http` or `https` URI, as a request to a proxy has it.
+    Absolute,
+    /// `host:port`, for `CONNECT` alone.
+    Authority,
+    /// `*`, for `OPTIONS` alone.
+    Asterisk,
+}
+
+/// What a request asks for, kept as written: percent escapes are not decoded, and dot segments not
+/// removed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Target {
+    text: String,
+    form: TargetForm,
+    path: String,
+    query: Option<String>,
+}
+
+/// A text that is no request target. An offset counts bytes from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InvalidTarget {
+    /// The text is empty.
+    Empty,
+    /// A byte that no URI takes, such as a space, a `#`, a control byte, or one that is not ASCII.
+    InvalidByte {
+        /// The position of the byte.
+        offset: usize,
+    },
+    /// The text starts with no `/` and is no `http` or `https` URI with a host.
+    UnknownForm,
+}
+
+impl fmt::Display for InvalidTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvalidTarget::Empty => write!(f, "the request target is empty"),
+            InvalidTarget::InvalidByte { offset } => {
+                write!(f, "the request target holds a byte no URI takes at offset {}", offset)
+            }
+            InvalidTarget::UnknownForm => write!(f, "the request target is no path and no http URI"),
+        }
+    }
+}
+
+impl Target {
+    /// The target of any method but `CONNECT`: a path, an `http` or `https` URI, or `*`.
+    pub fn parse(text: &str) -> Result<Target, InvalidTarget> {
+        let bytes = text.as_bytes();
+        check_bytes(bytes)?;
+        if text == "*" {
+            return Ok(Target {
+                text: String::from(text),
+                form: TargetForm::Asterisk,
+                path: String::from("*"),
+                query: None,
+            });
+        }
+        if bytes[0] == b'/' {
+            return Ok(split(text, TargetForm::Origin, 0));
+        }
+        let host = match after_scheme(bytes) {
+            Some(host) => host,
+            None => return Err(InvalidTarget::UnknownForm),
+        };
+        let mut path = host;
+        while path < bytes.len() && bytes[path] != b'/' && bytes[path] != b'?' {
+            path += 1;
+        }
+        if path == host {
+            return Err(InvalidTarget::UnknownForm);
+        }
+        Ok(split(text, TargetForm::Absolute, path))
+    }
+
+    /// The target of `CONNECT`: `host:port`. Only its bytes are checked.
+    pub fn parse_authority(text: &str) -> Result<Target, InvalidTarget> {
+        check_bytes(text.as_bytes())?;
+        Ok(Target {
+            text: String::from(text),
+            form: TargetForm::Authority,
+            path: String::new(),
+            query: None,
+        })
+    }
+
+    /// The target as written.
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// Which form the target has.
+    pub fn form(&self) -> TargetForm {
+        self.form
+    }
+
+    /// The path as written, still percent-encoded: from its `/`, `/` for a URI without a path, `*`
+    /// for the asterisk form, and empty for the authority form.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+
+    /// The query as written, without its `?`.
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+}
+
+fn check_bytes(bytes: &[u8]) -> Result<(), InvalidTarget> {
+    if bytes.is_empty() {
+        return Err(InvalidTarget::Empty);
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte <= b' ' || byte >= 0x7f || byte == b'#' {
+            return Err(InvalidTarget::InvalidByte { offset: index });
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Where the host starts after `http://` or `https://`, in any case.
+fn after_scheme(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 7 && bytes[0..7].eq_ignore_ascii_case(b"http://") {
+        return Some(7);
+    }
+    if bytes.len() >= 8 && bytes[0..8].eq_ignore_ascii_case(b"https://") {
+        return Some(8);
+    }
+    None
+}
+
+/// The target `text`, whose path starts at `start`. Every byte is ASCII, so each cut is at a
+/// character.
+fn split(text: &str, form: TargetForm, start: usize) -> Target {
+    let bytes = text.as_bytes();
+    let mut mark = start;
+    while mark < bytes.len() && bytes[mark] != b'?' {
+        mark += 1;
+    }
+    let path = if mark == start { String::from("/") } else { String::from(&text[start..mark]) };
+    let query = if mark < bytes.len() { Some(String::from(&text[mark + 1..bytes.len()])) } else { None };
+    Target { text: String::from(text), form, path, query }
+}

@@ -1,0 +1,120 @@
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use draht_dev__http::{Method, Request, Response, StatusCode};
+use draht_dev__http_date::{format_http_date, parse_http_date};
+use draht_dev__mime::from_path;
+use rattlebell__datetime::DateTime;
+
+use crate::path::below;
+
+/// 16 MiB
+const STANDARD_MAX_BYTES: u64 = 16_777_216;
+
+/// The files of one folder.
+#[derive(Debug, Clone)]
+pub struct StaticFiles {
+    /// The folder with no symbolic link in its path.
+    root: PathBuf,
+    max_bytes: u64,
+}
+
+impl StaticFiles {
+    /// The files below the folder `root`, which has to exist. A file above 16 MiB is not served.
+    pub fn new(root: &str) -> io::Result<StaticFiles> {
+        Ok(StaticFiles { root: fs::canonicalize(root)?, max_bytes: STANDARD_MAX_BYTES })
+    }
+
+    /// The same files, but for those of more than `max_bytes`. Each request holds its file in memory.
+    pub fn with_max_bytes(self, max_bytes: u64) -> StaticFiles {
+        StaticFiles { root: self.root, max_bytes }
+    }
+
+    /// The answer to a request for the file that the path of its target names.
+    pub fn serve(&self, request: &Request) -> Response {
+        self.serve_path(request, request.path())
+    }
+
+    /// The answer to a request for the file `path`, percent-encoded and below the folder, such as
+    /// the rest of a path that a route ends with.
+    ///
+    /// - A folder gives its `index.html`. Without a `/` at the end of the target it gives a redirect
+    ///   to the target with one, so that the links of the page work.
+    /// - `If-Modified-Since` gives 304 when the file is no newer.
+    /// - Any method but `GET` and `HEAD` gives 405.
+    /// - Everything else gives 404, and never says why.
+    pub fn serve_path(&self, request: &Request, path: &str) -> Response {
+        if request.method != Method::Get && request.method != Method::Head {
+            return with(Response::new(StatusCode::METHOD_NOT_ALLOWED), "allow", "GET, HEAD");
+        }
+        match self.find(request, path) {
+            Some(response) => response,
+            None => Response::text(StatusCode::NOT_FOUND, "Not Found\n"),
+        }
+    }
+
+    fn find(&self, request: &Request, path: &str) -> Option<Response> {
+        let relative = below(path)?;
+        let mut file = if relative.is_empty() { self.root.clone() } else { self.root.join(relative.as_str()) };
+        let mut name = relative;
+        if fs::metadata(&file).ok()?.is_dir() {
+            if !request.path().ends_with('/') {
+                return redirect(request);
+            }
+            file = file.join("index.html");
+            name = String::from("index.html");
+        } else if path.ends_with('/') {
+            return None;
+        }
+
+        // A symbolic link may lead anywhere, so the check is on where the path really ends.
+        let real = fs::canonicalize(&file).ok()?;
+        if !real.starts_with(&self.root) {
+            return None;
+        }
+        let metadata = fs::metadata(&real).ok()?;
+        // Opening a pipe would wait for its writer.
+        if !metadata.is_file() || metadata.len() > self.max_bytes {
+            return None;
+        }
+
+        let modified = metadata.modified().ok().and_then(|time| DateTime::from_system_time(time).ok());
+        let mut response = Response::new(StatusCode::OK);
+        if let Some(modified) = &modified {
+            response = with(response, "last-modified", &format_http_date(modified));
+            let since = request.headers.get_str("if-modified-since").and_then(|text| parse_http_date(text).ok());
+            // `If-None-Match` comes first where a client sends both, and no file here has a tag.
+            if let Some(since) = since {
+                if !request.headers.contains("if-none-match") && modified.unix_seconds() <= since.unix_seconds() {
+                    response.status = StatusCode::NOT_MODIFIED;
+                    return Some(response);
+                }
+            }
+        }
+        response = with(response, "content-type", from_path(&name));
+        // Without it, a browser may run a text that a user uploaded as a script.
+        response = with(response, "x-content-type-options", "nosniff");
+        response.body = fs::read(&real).ok()?;
+        Some(response)
+    }
+}
+
+/// To the same target with a `/` after its path. One that starts with `//` would name another host.
+fn redirect(request: &Request) -> Option<Response> {
+    let path = request.path();
+    if path.starts_with("//") {
+        return None;
+    }
+    let location = match request.query() {
+        Some(query) => format!("{}/?{}", path, query),
+        None => format!("{}/", path),
+    };
+    Some(with(Response::new(StatusCode::PERMANENT_REDIRECT), "location", &location))
+}
+
+/// `response` with one more field. A value that is none is left out: a target and a date never are.
+fn with(mut response: Response, name: &str, value: &str) -> Response {
+    let _ = response.headers.set(name, value);
+    response
+}

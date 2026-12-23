@@ -1,0 +1,11 @@
+{
+  "name": "draht_dev__http1",
+  "version": "0.1.0",
+  "description": "The wire format of HTTP/1.1 without a socket: a strict, limited request decoder that takes bytes as they arrive, and a response encoder.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["http", "http1", "parser", "chunked", "rfc9112"],
+  "dependencies": {
+    "draht_dev__http": { "path": "../http", "version": "^0.1.0" }
+  }
+}

@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+//! How long a body is: the framing fields of RFC 9112, section 6, and the size line of a chunk.
+
+use draht_dev__http::{Request, Version};
+
+use crate::error::DecodeError;
+
+/// How the end of a body is found.
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    /// By its length, which is 0 without a field that says otherwise.
+    Length(usize),
+    /// By its last chunk.
+    Chunked,
+}
+
+/// The framing of a request. A length that could be read in two ways is an error.
+pub(crate) fn framing(request: &Request, max_body_bytes: usize) -> Result<Framing, DecodeError> {
+    let encodings = request.headers.get_all("transfer-encoding");
+    let lengths = request.headers.get_all("content-length");
+    if !encodings.is_empty() {
+        if !lengths.is_empty() || request.version == Version::Http10 {
+            return Err(DecodeError::AmbiguousLength);
+        }
+        if encodings.len() > 1 || !encodings[0].as_bytes().eq_ignore_ascii_case(b"chunked") {
+            return Err(DecodeError::UnsupportedTransferEncoding);
+        }
+        return Ok(Framing::Chunked);
+    }
+    if lengths.is_empty() {
+        return Ok(Framing::Length(0));
+    }
+    if lengths.len() > 1 {
+        return Err(DecodeError::AmbiguousLength);
+    }
+    let digits = lengths[0].as_bytes();
+    if digits.is_empty() {
+        return Err(DecodeError::InvalidContentLength);
+    }
+    let mut length: usize = 0;
+    let mut is_too_large = false;
+    for byte in digits {
+        if !byte.is_ascii_digit() {
+            return Err(DecodeError::InvalidContentLength);
+        }
+        // Once above the limit it only has to stay there, so nothing overflows.
+        if !is_too_large {
+            length = length.saturating_mul(10).saturating_add((*byte - b'0') as usize);
+            is_too_large = length > max_body_bytes;
+        }
+    }
+    if is_too_large {
+        return Err(DecodeError::BodyTooLarge);
+    }
+    Ok(Framing::Length(length))
+}
+
+/// The size a chunk line names, without its CRLF: hexadecimal digits, then nothing or `;` and an
+/// extension, which is ignored. `room` is how much the body may still grow.
+pub(crate) fn chunk_size(line: &[u8], room: usize) -> Result<usize, DecodeError> {
+    let mut size: usize = 0;
+    let mut index = 0;
+    while index < line.len() && line[index] != b';' {
+        let digit = match line[index] {
+            b'0'..=b'9' => line[index] - b'0',
+            b'a'..=b'f' => line[index] - b'a' + 10,
+            b'A'..=b'F' => line[index] - b'A' + 10,
+            _ => return Err(DecodeError::InvalidChunk),
+        };
+        // 16 digits fill a usize.
+        if index >= 16 {
+            return Err(DecodeError::InvalidChunk);
+        }
+        size = size.wrapping_mul(16) | digit as usize;
+        index += 1;
+    }
+    if index == 0 {
+        return Err(DecodeError::InvalidChunk);
+    }
+    while index < line.len() {
+        if line[index] != b'\t' && (line[index] < b' ' || line[index] == 0x7f) {
+            return Err(DecodeError::InvalidChunk);
+        }
+        index += 1;
+    }
+    if size > room {
+        return Err(DecodeError::BodyTooLarge);
+    }
+    Ok(size)
+}

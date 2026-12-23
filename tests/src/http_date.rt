@@ -1,0 +1,35 @@
+use draht_dev__http_date::{format_http_date, parse_http_date, ParseError};
+use rattlebell__datetime::{DateTime, FieldError};
+
+pub fn run() {
+    // The example of RFC 9110, section 5.6.7, in its three forms.
+    let example = DateTime::new(1994, 11, 6, 8, 49, 37, 0).unwrap();
+    assert_eq!(format_http_date(&example), "Sun, 06 Nov 1994 08:49:37 GMT");
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Ok(example));
+    assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Ok(example));
+    assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Ok(example));
+
+    assert_eq!(format_http_date(&DateTime::UNIX_EPOCH), "Thu, 01 Jan 1970 00:00:00 GMT");
+    let mut seconds: i64 = 0;
+    while seconds < 4_000_000_000 {
+        let date = DateTime::from_unix(seconds, 0).unwrap();
+        assert_eq!(parse_http_date(&format_http_date(&date)), Ok(date));
+        // A little more than 11 days, so every month and day of the week comes up.
+        seconds += 1_000_003;
+    }
+
+    let leap = DateTime::new(2068, 2, 29, 0, 0, 0, 0).unwrap();
+    assert_eq!(parse_http_date("Wednesday, 29-Feb-68 00:00:00 GMT"), Ok(leap));
+
+    assert_eq!(parse_http_date(""), Err(ParseError::Syntax { offset: 0 }));
+    assert_eq!(parse_http_date("Mon, 06 Nov 1994 08:49:37 GMT"), Err(ParseError::WrongWeekday));
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"), Err(ParseError::Syntax { offset: 26 }));
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT "), Err(ParseError::Syntax { offset: 29 }));
+    assert_eq!(parse_http_date("Sun, 6 Nov 1994 08:49:37 GMT"), Err(ParseError::Syntax { offset: 6 }));
+    assert_eq!(parse_http_date("Sun, 06 nov 1994 08:49:37 GMT"), Err(ParseError::Syntax { offset: 8 }));
+    assert_eq!(
+        parse_http_date("Wed, 30 Feb 1994 08:49:37 GMT"),
+        Err(ParseError::Field(FieldError::Day { day: 30, last_day: 28 }))
+    );
+    println!("http_date: ok");
+}

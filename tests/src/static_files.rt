@@ -1,0 +1,88 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+
+use draht_dev__http::{Method, Request, Response, StatusCode, Target};
+use draht_dev__static_files::StaticFiles;
+
+/// Needs a folder `/tmp` it can write to.
+pub fn run() {
+    let _ = fs::remove_dir_all("/tmp/static_files");
+    fs::create_dir_all("/tmp/static_files/www/docs").unwrap();
+    fs::create_dir_all("/tmp/static_files/www/empty").unwrap();
+    fs::create_dir_all("/tmp/static_files/www-other").unwrap();
+    fs::write("/tmp/static_files/secret.txt", "secret").unwrap();
+    fs::write("/tmp/static_files/www-other/a.txt", "secret").unwrap();
+    fs::write("/tmp/static_files/www/index.html", "<p>home").unwrap();
+    fs::write("/tmp/static_files/www/docs/index.html", "<p>docs").unwrap();
+    fs::write("/tmp/static_files/www/a b.txt", "blank").unwrap();
+    fs::write("/tmp/static_files/www/.env", "secret").unwrap();
+    symlink("/tmp/static_files/secret.txt", "/tmp/static_files/www/out.txt").unwrap();
+    symlink("/tmp/static_files/www-other", "/tmp/static_files/www/other").unwrap();
+    symlink("/tmp/static_files/www/index.html", "/tmp/static_files/www/in.html").unwrap();
+
+    assert!(StaticFiles::new("/tmp/static_files/missing").is_err());
+    let files = StaticFiles::new("/tmp/static_files/www").unwrap();
+
+    let home = files.serve(&request(Method::Get, "/?a=b"));
+    assert_eq!(home.status, StatusCode::OK);
+    assert_eq!(home.body.as_slice(), b"<p>home");
+    assert_eq!(home.headers.get_str("content-type"), Some("text/html; charset=utf-8"));
+    assert_eq!(home.headers.get_str("x-content-type-options"), Some("nosniff"));
+    assert_eq!(body(&files, "/docs/"), "<p>docs");
+    assert_eq!(body(&files, "/a%20b.txt"), "blank");
+    assert_eq!(body(&files, "/in.html"), "<p>home");
+
+    let moved = files.serve(&request(Method::Get, "/docs?a=b"));
+    assert_eq!(moved.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(moved.headers.get_str("location"), Some("/docs/?a=b"));
+
+    let refused = [
+        "/missing", "/empty/", "/../secret.txt", "/%2e%2e/secret.txt", "/docs/../../secret.txt", "/..%2fsecret.txt",
+        "/docs%2findex.html", "/.env", "/%2eenv", "/docs//index.html", "//", "//docs", "/./index.html", "/index.html/",
+        "/a%00b", "/..%5csecret.txt", "/%ff", "/%", "/out.txt", "/other/a.txt", "/other",
+        "//tmp/static_files/secret.txt", "*",
+    ];
+    for path in refused {
+        let response = files.serve(&request(Method::Get, path));
+        // The link to a folder outside is the one name that a redirect gives away.
+        let expected = if path == "/other" { StatusCode::PERMANENT_REDIRECT } else { StatusCode::NOT_FOUND };
+        assert_eq!(response.status, expected);
+        assert!(response.body.as_slice() != b"secret");
+    }
+    assert_eq!(files.serve(&request(Method::Get, "/other/")).status, StatusCode::NOT_FOUND);
+
+    let post = files.serve(&request(Method::Post, "/"));
+    assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(post.headers.get_str("allow"), Some("GET, HEAD"));
+
+    let date = home.headers.get_str("last-modified").unwrap();
+    assert_eq!(since(&files, date).status, StatusCode::NOT_MODIFIED);
+    assert!(since(&files, date).body.is_empty());
+    assert_eq!(since(&files, "Thu, 01 Jan 1970 00:00:00 GMT").status, StatusCode::OK);
+    assert_eq!(since(&files, "yesterday").status, StatusCode::OK);
+
+    let mounted = request(Method::Get, "/assets/docs/index.html");
+    assert_eq!(files.serve_path(&mounted, "docs/index.html").body.as_slice(), b"<p>docs");
+    let small = files.with_max_bytes(5);
+    assert_eq!(body(&small, "/a%20b.txt"), "blank");
+    assert_eq!(small.serve(&request(Method::Get, "/index.html")).status, StatusCode::NOT_FOUND);
+
+    fs::remove_dir_all("/tmp/static_files").unwrap();
+    println!("static_files: ok");
+}
+
+fn request(method: Method, target: &str) -> Request {
+    Request::new(method, Target::parse(target).unwrap())
+}
+
+fn since(files: &StaticFiles, date: &str) -> Response {
+    let mut request = request(Method::Get, "/");
+    request.headers.set("if-modified-since", date).unwrap();
+    files.serve(&request)
+}
+
+fn body(files: &StaticFiles, target: &str) -> String {
+    let response = files.serve(&request(Method::Get, target));
+    assert_eq!(response.status, StatusCode::OK);
+    String::from_utf8(response.body).unwrap()
+}

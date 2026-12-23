@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__datetime::{DateTime, FieldError};
+
+use crate::names::{day_name, MONTHS};
+
+/// Why a text is no date of HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ParseError {
+    /// The text has none of the three forms.
+    Syntax {
+        /// The position of the first byte that fits none, counted in bytes from 0.
+        offset: usize,
+    },
+    /// A number is out of range, such as February 30. A leap second is refused too.
+    Field(FieldError),
+    /// The day of the week is not that of the date.
+    WrongWeekday,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Syntax { offset } => write!(f, "no date of HTTP at offset {}", offset),
+            ParseError::Field(error) => write!(f, "{}", error),
+            ParseError::WrongWeekday => write!(f, "the day of the week is not that of the date"),
+        }
+    }
+}
+
+/// The date written in `text`, in any of the three forms of RFC 9110, section 5.6.7:
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT`, and
+/// `Sun Nov  6 08:49:37 1994`.
+///
+/// The second form has two digits for the year: 70 to 99 stand for 1970 to 1999, and 00 to 69 for
+/// 2000 to 2069.
+pub fn parse_http_date(text: &str) -> Result<DateTime, ParseError> {
+    let mut reader = Reader { bytes: text.as_bytes(), index: 0 };
+    let mut letters = 0;
+    while letters < text.len() && reader.bytes[letters].is_ascii_alphabetic() {
+        letters += 1;
+    }
+    let written_day = &text[0..letters];
+    reader.index = letters;
+    let (date, is_long) = if letters < text.len() && reader.bytes[letters] == b' ' {
+        (reader.asctime()?, false)
+    } else {
+        reader.expect(b", ")?;
+        if letters == 3 {
+            (reader.fixed()?, false)
+        } else {
+            (reader.rfc850()?, true)
+        }
+    };
+    if reader.index != text.len() {
+        return Err(ParseError::Syntax { offset: reader.index });
+    }
+    let day = day_name(date.weekday());
+    let expected = if is_long { day } else { &day[0..3] };
+    if written_day != expected {
+        return Err(ParseError::WrongWeekday);
+    }
+    Ok(date)
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl Reader<'_> {
+    /// `06 Nov 1994 08:49:37 GMT`
+    fn fixed(&mut self) -> Result<DateTime, ParseError> {
+        let day = self.number(2)?;
+        self.expect(b" ")?;
+        let month = self.month()?;
+        self.expect(b" ")?;
+        let year = self.number(4)?;
+        self.expect(b" ")?;
+        let time = self.time()?;
+        self.expect(b" GMT")?;
+        build(year, month, day, time)
+    }
+
+    /// `06-Nov-94 08:49:37 GMT`
+    fn rfc850(&mut self) -> Result<DateTime, ParseError> {
+        let day = self.number(2)?;
+        self.expect(b"-")?;
+        let month = self.month()?;
+        self.expect(b"-")?;
+        let short = self.number(2)?;
+        self.expect(b" ")?;
+        let time = self.time()?;
+        self.expect(b" GMT")?;
+        let year = if short >= 70 { 1900 + short } else { 2000 + short };
+        build(year, month, day, time)
+    }
+
+    /// ` Nov  6 08:49:37 1994`, where a day below 10 has a space in place of its first digit.
+    fn asctime(&mut self) -> Result<DateTime, ParseError> {
+        self.expect(b" ")?;
+        let month = self.month()?;
+        self.expect(b" ")?;
+        let day = if self.index < self.bytes.len() && self.bytes[self.index] == b' ' {
+            self.index += 1;
+            self.number(1)?
+        } else {
+            self.number(2)?
+        };
+        self.expect(b" ")?;
+        let time = self.time()?;
+        self.expect(b" ")?;
+        let year = self.number(4)?;
+        build(year, month, day, time)
+    }
+
+    fn time(&mut self) -> Result<(u16, u16, u16), ParseError> {
+        let hour = self.number(2)?;
+        self.expect(b":")?;
+        let minute = self.number(2)?;
+        self.expect(b":")?;
+        let second = self.number(2)?;
+        Ok((hour, minute, second))
+    }
+
+    /// The number of the month, from 1.
+    fn month(&mut self) -> Result<u16, ParseError> {
+        let end = self.index + 3;
+        if end <= self.bytes.len() {
+            let mut month = 0;
+            while month < 12 {
+                if &self.bytes[self.index..end] == MONTHS[month].as_bytes() {
+                    self.index = end;
+                    return Ok(month as u16 + 1);
+                }
+                month += 1;
+            }
+        }
+        Err(ParseError::Syntax { offset: self.index })
+    }
+
+    /// A number of exactly `count` digits, at most four.
+    fn number(&mut self, count: usize) -> Result<u16, ParseError> {
+        let mut value: u16 = 0;
+        let mut read = 0;
+        while read < count {
+            if self.index >= self.bytes.len() || !self.bytes[self.index].is_ascii_digit() {
+                return Err(ParseError::Syntax { offset: self.index });
+            }
+            value = value * 10 + (self.bytes[self.index] - b'0') as u16;
+            self.index += 1;
+            read += 1;
+        }
+        Ok(value)
+    }
+
+    fn expect(&mut self, text: &[u8]) -> Result<(), ParseError> {
+        for byte in text {
+            if self.index >= self.bytes.len() || self.bytes[self.index] != *byte {
+                return Err(ParseError::Syntax { offset: self.index });
+            }
+            self.index += 1;
+        }
+        Ok(())
+    }
+}
+
+fn build(year: u16, month: u16, day: u16, time: (u16, u16, u16)) -> Result<DateTime, ParseError> {
+    DateTime::new(year, month as u8, day as u8, time.0 as u8, time.1 as u8, time.2 as u8, 0).map_err(ParseError::Field)
+}

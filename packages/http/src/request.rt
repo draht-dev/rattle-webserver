@@ -1,0 +1,45 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::headers::Headers;
+use crate::method::Method;
+use crate::target::Target;
+use crate::version::Version;
+
+/// A request with its whole body in memory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// What the request asks for.
+    pub target: Target,
+    /// The version the client wrote.
+    pub version: Version,
+    /// The header fields.
+    pub headers: Headers,
+    /// The body, empty when there is none, and already without its chunks.
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// A request of HTTP/1.1 with no header fields and no body.
+    pub fn new(method: Method, target: Target) -> Request {
+        Request { method, target, version: Version::Http11, headers: Headers::new(), body: Vec::new() }
+    }
+
+    /// The path as written, still percent-encoded.
+    pub fn path(&self) -> &str {
+        self.target.path()
+    }
+
+    /// The query as written, without its `?`.
+    pub fn query(&self) -> Option<&str> {
+        self.target.query()
+    }
+
+    /// The body as text, or `None` when it is not UTF-8.
+    pub fn body_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.body.as_slice()).ok()
+    }
+}

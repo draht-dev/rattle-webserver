@@ -1,0 +1,11 @@
+//! Finds the route of an HTTP request by its method and path.
+//!
+//! A `Router<T>` maps patterns such as `/users/:id` and `/files/*path` to values of any type, such as
+//! handlers. It decodes each segment by itself, so an escaped `/` never splits one, and refuses dot
+//! segments. No request panics, and no function does IO.
+
+mod pattern;
+mod router;
+
+pub use pattern::PatternError;
+pub use router::{Match, Params, Router};

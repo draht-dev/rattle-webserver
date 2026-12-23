@@ -1,0 +1,168 @@
+//! One connection, from its first byte to its close.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use draht_dev__http::{Request, Response, StatusCode};
+use draht_dev__http1::{encode_response, Exchange, RequestDecoder, CONTINUE};
+use draht_dev__http_date::format_http_date;
+use rattlebell__datetime::DateTime;
+
+use crate::config::Config;
+
+/// How long a closing server still reads what the client sends, so that the client gets to read the
+/// last response. A close with unread bytes would reset the connection. A number, since the verified
+/// build takes no constant that calls a function.
+const LINGER_MILLIS: u64 = 500;
+/// How much it reads in that time.
+const LINGER_BYTES: usize = 262_144;
+/// How often an idle connection looks whether the server stops.
+const STOP_CHECK_MILLIS: u64 = 250;
+
+/// What came of waiting for a request.
+enum Arrival {
+    Request(Request),
+    /// The client closed, or was idle for too long, or the server stops: nothing to answer.
+    Gone,
+    /// The bytes are no request, or took too long.
+    Refused(StatusCode),
+}
+
+/// Serves requests until either side closes.
+pub(crate) fn serve<H>(mut stream: TcpStream, config: &Config, stops: &AtomicBool, handler: &H)
+where
+    H: Fn(&Request) -> Response,
+{
+    // Each response is written whole, so waiting to fill a packet only delays its end.
+    let _ = stream.set_nodelay(true);
+    let mut decoder = RequestDecoder::new(config.limits);
+    let mut served = 0;
+    loop {
+        match receive(&mut stream, &mut decoder, config, stops) {
+            Arrival::Request(request) => {
+                served += 1;
+                let response = handler(&request);
+                let mut exchange = Exchange::of(&request);
+                if served >= config.max_requests || stops.load(Ordering::Acquire) {
+                    exchange = exchange.and_close();
+                }
+                let bytes = encode_response(&response, &exchange, now().as_deref());
+                if !send(&mut stream, &bytes, config.write_timeout) {
+                    return;
+                }
+                if !exchange.keeps_alive_after(&response) {
+                    break;
+                }
+            }
+            Arrival::Gone => return,
+            Arrival::Refused(status) => {
+                refuse(&mut stream, status, config.write_timeout);
+                break;
+            }
+        }
+    }
+    linger(&mut stream);
+}
+
+/// Answers with an empty response of `status`, after which the connection closes.
+pub(crate) fn refuse(stream: &mut TcpStream, status: StatusCode, timeout: Duration) {
+    let bytes = encode_response(&Response::new(status), &Exchange::closing(), now().as_deref());
+    let _ = send(stream, &bytes, timeout);
+}
+
+fn receive(stream: &mut TcpStream, decoder: &mut RequestDecoder, config: &Config, stops: &AtomicBool) -> Arrival {
+    let mut buffer = [0u8; 16_384];
+    let started = Instant::now();
+    // When the first byte of the request came, which starts its deadline.
+    let mut first_byte: Option<Instant> = None;
+    loop {
+        match decoder.next() {
+            Ok(Some(request)) => return Arrival::Request(request),
+            Ok(None) => {}
+            Err(error) => return Arrival::Refused(error.status()),
+        }
+        if decoder.take_continue() && !send(stream, CONTINUE, config.write_timeout) {
+            return Arrival::Gone;
+        }
+        let is_idle = decoder.is_idle();
+        if !is_idle && first_byte.is_none() {
+            first_byte = Some(Instant::now());
+        }
+        let left = match first_byte {
+            Some(first) => config.request_timeout.saturating_sub(first.elapsed()),
+            None => config.idle_timeout.saturating_sub(started.elapsed()),
+        };
+        // Linux takes a timeout of 0 as none at all.
+        if left < Duration::from_millis(1) {
+            return if is_idle { Arrival::Gone } else { Arrival::Refused(StatusCode::REQUEST_TIMEOUT) };
+        }
+        if is_idle && stops.load(Ordering::Acquire) {
+            return Arrival::Gone;
+        }
+        let stop_check = Duration::from_millis(STOP_CHECK_MILLIS);
+        let wait = if is_idle && left > stop_check { stop_check } else { left };
+        if stream.set_read_timeout(Some(wait)).is_err() {
+            return Arrival::Gone;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return Arrival::Gone,
+            Ok(count) => decoder.feed(&buffer[0..count]),
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => {}
+                _ => return Arrival::Gone,
+            },
+        }
+    }
+}
+
+/// Writes all of `bytes` before `timeout` is over, and says whether it did. The timeout of a socket
+/// starts again at each write, so a client that reads a byte at a time needs this deadline as well.
+fn send(stream: &mut TcpStream, bytes: &[u8], timeout: Duration) -> bool {
+    let started = Instant::now();
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let left = timeout.saturating_sub(started.elapsed());
+        if left < Duration::from_millis(1) || stream.set_write_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match stream.write(&bytes[sent..bytes.len()]) {
+            Ok(0) => return false,
+            Ok(count) => sent += count,
+            Err(error) => match error.kind() {
+                ErrorKind::Interrupted => {}
+                _ => return false,
+            },
+        }
+    }
+    true
+}
+
+fn linger(stream: &mut TcpStream) {
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let started = Instant::now();
+    let mut buffer = [0u8; 4096];
+    let mut read = 0;
+    while read < LINGER_BYTES {
+        let left = Duration::from_millis(LINGER_MILLIS).saturating_sub(started.elapsed());
+        if left < Duration::from_millis(1) || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => read += count,
+            Err(_) => return,
+        }
+    }
+}
+
+/// The value of a `Date` field, or `None` when the clock is outside the years 0000 to 9999.
+fn now() -> Option<String> {
+    match DateTime::from_system_time(SystemTime::now()) {
+        Ok(date) => Some(format_http_date(&date)),
+        Err(_) => None,
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "draht_dev__http_server",
+  "version": "0.1.0",
+  "description": "An HTTP/1.1 server on a pool of threads, with keep-alive, deadlines for slow clients, limits, and a clean shutdown.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["http", "server", "web", "webserver", "tcp"],
+  "dependencies": {
+    "draht_dev__http": { "path": "../http", "version": "^0.1.0" },
+    "draht_dev__http1": { "path": "../http1", "version": "^0.1.0" },
+    "draht_dev__http_date": { "path": "../http_date", "version": "^0.1.0" },
+    "rattlebell__datetime": "^0.1.0"
+  }
+}

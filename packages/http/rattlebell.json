@@ -1,0 +1,8 @@
+{
+  "name": "draht_dev__http",
+  "version": "0.1.0",
+  "description": "The types of an HTTP message: method, target, status, headers, request, and response, each checked when it is made.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/draht-dev/rattle-webserver",
+  "keywords": ["http", "request", "response", "headers", "rfc9110"]
+}

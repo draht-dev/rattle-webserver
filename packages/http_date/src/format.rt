@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+
+use rattlebell__datetime::DateTime;
+
+use crate::names::{day_name, MONTHS};
+
+/// The date as a header field writes it, such as `Sun, 06 Nov 1994 08:49:37 GMT`. The nanoseconds
+/// are cut, since the form has none.
+pub fn format_http_date(date: &DateTime) -> String {
+    let day = day_name(date.weekday());
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        &day[0..3],
+        date.day(),
+        MONTHS[(date.month() - 1) as usize],
+        date.year(),
+        date.hour(),
+        date.minute(),
+        date.second()
+    )
+}
